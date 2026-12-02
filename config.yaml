@@ -8,6 +8,15 @@ routing:
     latency: 0.10 # deliberately the smallest factor (CONSTITUTION §2.5)
   latency_ceiling_ms: 5000 # above this, latency scores zero and stays eligible
 
+# Operational telemetry and EWMA estimator settings (M5, spec §10).
+# Presence of this block enables telemetry; omitting it disables telemetry collection.
+telemetry:
+  half_life_seconds: 3600
+  min_samples: 5
+  reliability_floor: 0.5
+  retention_days: 30
+  max_observations: 10000
+
 models:
   - id: "google/gemini-3.5-flash-lite"
     provider: "google"

@@ -50,6 +50,7 @@ from free_router.core.exceptions import (
     ValidationError,
 )
 from free_router.core.logging import configure_logging, log_context
+from free_router.core.telemetry import TelemetryRecorder
 from free_router.db.engine import DatabaseInitializationError, init_db_engine
 from free_router.keys.manager import KeyManager
 from free_router.quota.breaker import ContextBreaker
@@ -61,6 +62,7 @@ from free_router.quota.persistence import (
     RestoreReport,
 )
 from free_router.quota.tracker import QuotaTracker
+from free_router.telemetry import TelemetryStore
 
 logger = logging.getLogger(__name__)
 
@@ -162,7 +164,31 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # construction would silently discard, which would defeat the quota
     # reservation cycle entirely.
     app.state.http_client = httpx.AsyncClient(timeout=http_client_timeout(app.state.config))
-    app.state.dispatcher = _build_dispatcher(app.state.config, app.state.http_client, quota_store)
+
+    # Telemetry recorder: opt-in via config.telemetry presence (M5, spec §10).
+    # Built before the dispatcher so the recorder is a constructor dependency
+    # rather than a private attribute mutated after construction. When the block
+    # is absent, the recorder is None and dispatch preserves exact M4 behaviour.
+    app.state.telemetry_recorder = None
+    telemetry_cfg = app.state.config.telemetry
+    if telemetry_cfg is not None:
+        tele_store = TelemetryStore(
+            app.state.db_engine,
+            retention_days=telemetry_cfg.retention_days,
+            max_observations=telemetry_cfg.max_observations,
+        )
+        recorder = TelemetryRecorder(store=tele_store, config=telemetry_cfg)
+        # Restore before serving and before the writer starts: a request must
+        # rank against the estimate the previous process left behind.
+        await recorder.restore()
+        app.state.telemetry_recorder = recorder
+
+    app.state.dispatcher = _build_dispatcher(
+        app.state.config,
+        app.state.http_client,
+        quota_store,
+        telemetry=app.state.telemetry_recorder,
+    )
 
     # Restored **before** the listener accepts anything. A request dispatched
     # against an unrestored counter would spend capacity the router believes it
@@ -192,11 +218,19 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     )
     app.state.persistence.start()
 
+    if app.state.telemetry_recorder is not None:
+        app.state.telemetry_recorder.start()
+        logger.info("telemetry_enabled", extra={"event": "telemetry_enabled"})
+
     logger.info("startup_completed", extra={"event": "startup_completed"})
 
     try:
         yield
     finally:
+        # Drain and stop the telemetry recorder before closing the DB engine.
+        tele_recorder: TelemetryRecorder | None = getattr(app.state, "telemetry_recorder", None)
+        if tele_recorder is not None:
+            await tele_recorder.close()
         # The final flush happens here: a clean shutdown should not be able to
         # lose the last interval of counters.
         coordinator: PersistenceCoordinator | None = getattr(app.state, "persistence", None)
@@ -218,7 +252,11 @@ async def _load_config() -> Config:
 
 
 def _build_dispatcher(
-    config: Config, http_client: httpx.AsyncClient, store: QuotaStateStore
+    config: Config,
+    http_client: httpx.AsyncClient,
+    store: QuotaStateStore,
+    *,
+    telemetry: TelemetryRecorder | None = None,
 ) -> Dispatcher:
     """Construct the dispatcher's whole object graph from configuration.
 
@@ -256,6 +294,7 @@ def _build_dispatcher(
         max_attempts=config.dispatch.max_attempts,
         attempt_budget_seconds=config.dispatch.attempt_budget_seconds,
         backoff_seconds=config.dispatch.backoff_seconds,
+        telemetry=telemetry,
     )
 
 

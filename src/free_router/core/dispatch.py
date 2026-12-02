@@ -43,7 +43,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
 
 import httpx
 
@@ -66,6 +68,9 @@ from free_router.quota.breaker import ContextBreaker
 from free_router.quota.cooldown import CooldownManager
 from free_router.quota.estimation import estimate_input_tokens
 from free_router.quota.tracker import QuotaTracker
+
+if TYPE_CHECKING:
+    from free_router.core.telemetry import TelemetryRecorder
 
 __all__ = ["DispatchOutcome", "Dispatcher"]
 
@@ -143,6 +148,7 @@ class Dispatcher:
         max_attempts: int = 2,
         attempt_budget_seconds: float = 10.0,
         backoff_seconds: float = 0.2,
+        telemetry: TelemetryRecorder | None = None,
     ) -> None:
         """Wire the dispatcher's collaborators.
 
@@ -156,6 +162,8 @@ class Dispatcher:
             attempt_budget_seconds: Wall-clock ceiling for the whole request.
             backoff_seconds: Delay before retrying a transient fault. Never
                 applied to a rate limit.
+            telemetry: Optional telemetry recorder. When ``None``, telemetry
+                collection is disabled (default M4 behaviour).
         """
         self._keys = key_manager
         self._quota = quota
@@ -165,6 +173,7 @@ class Dispatcher:
         self._max_attempts = max_attempts
         self._attempt_budget = attempt_budget_seconds
         self._backoff = backoff_seconds
+        self._telemetry = telemetry
 
     @property
     def quota(self) -> QuotaTracker:
@@ -186,8 +195,78 @@ class Dispatcher:
         """The credential pool. Read-only, for the persistence layer."""
         return self._keys
 
+    @property
+    def telemetry(self) -> TelemetryRecorder | None:
+        """The telemetry recorder, or ``None`` when telemetry is disabled."""
+        return self._telemetry
+
+    def _observe(
+        self,
+        *,
+        model_id: str,
+        provider: str,
+        exc: BaseException | None,
+        response: NormalizedResponse | None,
+        latency_ms: float,
+        request: NormalizedRequest,
+        reserved_tokens: int | None,
+        actual_tokens: int | None,
+        decision: dict[str, Any] | None,
+    ) -> None:
+        """Enqueue one terminal telemetry observation.
+
+        No-op when telemetry is disabled. This method never raises: a telemetry
+        defect must not change the response the client receives.
+        """
+        if self._telemetry is None:
+            return
+        from free_router.core.telemetry import (
+            Observation,
+            check_structural_validity,
+            classify_completion,
+            structured_output_requested,
+        )
+
+        try:
+            tool_requested = bool(request.tools)
+            structured_requested = structured_output_requested(request.response_format)
+            tool_valid, structured_valid = check_structural_validity(
+                response, tool_requested, structured_requested
+            )
+            outcome, http_status = classify_completion(
+                exc=exc,
+                response=response,
+                tool_requested=tool_requested,
+                structured_requested=structured_requested,
+            )
+
+            self._telemetry.observe(
+                Observation(
+                    provider=provider,
+                    model_id=model_id,
+                    outcome=outcome,
+                    latency_ms=latency_ms,
+                    http_status=http_status,
+                    tool_requested=tool_requested,
+                    tool_valid=tool_valid,
+                    structured_requested=structured_requested,
+                    structured_valid=structured_valid,
+                    reserved_tokens=reserved_tokens,
+                    actual_tokens=actual_tokens,
+                    decision=decision,
+                )
+            )
+        except Exception:
+            logger.exception(
+                "telemetry_observe_failed", extra={"event": "telemetry_observe_failed"}
+            )
+
     async def dispatch(
-        self, request: NormalizedRequest, provider: str, model_id: str
+        self,
+        request: NormalizedRequest,
+        provider: str,
+        model_id: str,
+        decision: dict[str, Any] | None = None,
     ) -> DispatchOutcome:
         """Dispatch one request, retrying transient faults and failing over keys.
 
@@ -217,182 +296,227 @@ class Dispatcher:
         aliases: list[str] = []
         failovers = 0
         last_error: RouterBaseError | None = None
+        dispatched = False
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self._attempt_budget
+        # Total request latency, not per-attempt latency: internal retries are
+        # one client experience and therefore one observation.
+        started = time.monotonic()
 
-        for attempt in range(1, self._max_attempts + 1):
-            # --- Capacity gates, before anything is sent. -------------------
-            self._check_capacity(provider, model_id, estimated)
+        try:
+            for attempt in range(1, self._max_attempts + 1):
+                # --- Capacity gates, before anything is sent. ---------------
+                self._check_capacity(provider, model_id, estimated)
 
-            if loop.time() >= deadline:
-                break
+                if loop.time() >= deadline:
+                    break
 
-            selection = await self._keys.select(provider, model_id)
-            if selection.key is None:
-                # Every credential is suspended. If a provider error started
-                # this, that error is the honest answer -- an upstream that
-                # rejected every credential we hold is an auth problem, not a
-                # capacity problem, and 503 would misattribute it.
-                if last_error is not None:
-                    raise last_error
-                raise NoAvailableCapacityError(
-                    f"No eligible credential is available for model '{model_id}'."
-                )
-
-            key = selection.key
-            aliases.append(key.alias)
-            reservation = await self._quota.reserve(provider, model_id, estimated)
-            if reservation is None:
-                if last_error is not None:
-                    raise RetriesExhaustedError(
-                        "Quota was exhausted while retrying after an upstream fault."
-                    ) from last_error
-                raise NoAvailableCapacityError(f"No quota remains for model '{model_id}'.")
-
-            logger.info(
-                "provider_dispatched",
-                extra={
-                    "event": "provider_dispatched",
-                    "key_alias": key.alias,
-                    "selection_reason": selection.reason.value,
-                    "attempt": attempt,
-                },
-            )
-
-            try:
-                adapter = build_adapter(provider, self._http_client)
-                response = await adapter.chat_completion(request, model_id, key)
-            except ProviderRateLimitError as exc:
-                # The request was sent, so its quota is spent regardless.
-                await self._quota.reconcile(reservation, None)
-                await self._cooldown.enter(
-                    provider, model_id, provider_hint=exc.retry_after, reason="rate_limited"
-                )
-                # A burst and a daily cap arrive as the same 429 and demand
-                # opposite things from the client: "wait a minute" versus "come
-                # back tomorrow". Reporting both as a rate limit leaves an
-                # operator guessing which.
-                daily = is_daily_cap(self._quota, provider, model_id, exc)
-                if daily:
-                    exc = ProviderDailyQuotaExhaustedError(
-                        f"Model '{model_id}' has exhausted its daily request budget.",
-                        retry_after=exc.retry_after,
-                        provider_code=exc.provider_code,
+                selection = await self._keys.select(provider, model_id)
+                if selection.key is None:
+                    # Every credential is suspended. If a provider error started
+                    # this, that error is the honest answer -- an upstream that
+                    # rejected every credential we hold is an auth problem, not a
+                    # capacity problem, and 503 would misattribute it.
+                    if last_error is not None:
+                        raise last_error
+                    raise NoAvailableCapacityError(
+                        f"No eligible credential is available for model '{model_id}'."
                     )
-                last_error = exc
-                logger.info(
-                    "provider_rate_limited",
-                    extra={
-                        "event": "provider_rate_limited",
-                        "key_alias": key.alias,
-                        "attempt": attempt,
-                        "retry_after": exc.retry_after,
-                        "limit_scope": "daily" if daily else "burst",
-                    },
-                )
-                # No failover, no retry. The capacity unit is now cooling, and the
-                # next iteration's gate refuses to dispatch. See the module
-                # docstring for why a second key would learn nothing.
-                raise exc
 
-            except ProviderAuthError as exc:
-                # The credential itself is dead. Suspend it so later requests do
-                # not walk into the same wall; the model may still be fine on a
-                # different credential.
-                await self._quota.reconcile(reservation, None)
-                await self._keys.suspend(provider, model_id, key.alias)
-                last_error = exc
-                failovers += 1
+                key = selection.key
+                aliases.append(key.alias)
+                reservation = await self._quota.reserve(provider, model_id, estimated)
+                if reservation is None:
+                    if last_error is not None:
+                        raise RetriesExhaustedError(
+                            "Quota was exhausted while retrying after an upstream fault."
+                        ) from last_error
+                    raise NoAvailableCapacityError(f"No quota remains for model '{model_id}'.")
+
                 logger.info(
-                    "credential_suspended",
+                    "provider_dispatched",
                     extra={
-                        "event": "credential_suspended",
+                        "event": "provider_dispatched",
                         "key_alias": key.alias,
+                        "selection_reason": selection.reason.value,
                         "attempt": attempt,
                     },
                 )
-                continue
 
-            except ProviderValidationError as exc:
-                # Never retried: the provider will not accept this payload, and a
-                # second attempt would fail identically. The reservation is
-                # reconciled because the call did consume quota.
-                await self._quota.reconcile(reservation, None)
-                if exc.context_length:
-                    # CONSTITUTION 8.2: degrade the model for requests of this
-                    # size rather than rediscovering the limit on every one of
-                    # them. Recorded in OUR token estimate, not the provider's
-                    # count -- different tokenizers are not comparable.
-                    await self._breaker.record_failure(provider, model_id, estimated)
+                dispatched = True
+                try:
+                    adapter = build_adapter(provider, self._http_client)
+                    response = await adapter.chat_completion(request, model_id, key)
+                except ProviderRateLimitError as exc:
+                    # The request was sent, so its quota is spent regardless.
+                    await self._quota.reconcile(reservation, None)
+                    await self._cooldown.enter(
+                        provider, model_id, provider_hint=exc.retry_after, reason="rate_limited"
+                    )
+                    # A burst and a daily cap arrive as the same 429 and demand
+                    # opposite things from the client: "wait a minute" versus
+                    # "come back tomorrow". Reporting both as a rate limit leaves
+                    # an operator guessing which.
+                    daily = is_daily_cap(self._quota, provider, model_id, exc)
+                    if daily:
+                        exc = ProviderDailyQuotaExhaustedError(
+                            f"Model '{model_id}' has exhausted its daily request budget.",
+                            retry_after=exc.retry_after,
+                            provider_code=exc.provider_code,
+                        )
+                    last_error = exc
                     logger.info(
-                        "model_degraded_for_large_context",
+                        "provider_rate_limited",
                         extra={
-                            "event": "model_degraded_for_large_context",
+                            "event": "provider_rate_limited",
                             "key_alias": key.alias,
                             "attempt": attempt,
-                            "estimated_tokens": estimated,
+                            "retry_after": exc.retry_after,
+                            "limit_scope": "daily" if daily else "burst",
                         },
                     )
-                raise
+                    # No failover, no retry. The capacity unit is now cooling, and
+                    # the next iteration's gate refuses to dispatch. See the module
+                    # docstring for why a second key would learn nothing.
+                    raise exc
 
-            except (ProviderServerError, ProviderTimeoutError) as exc:
-                await self._quota.reconcile(reservation, None)
-                if not exc.retryable:
-                    # A defect, not overload: the same call will fail the same
-                    # way, and the retry spends quota to learn nothing (A4 item
-                    # 3). The provider's own signal decided this in the adapter;
-                    # the dispatcher only honours it.
+                except ProviderAuthError as exc:
+                    # The credential itself is dead. Suspend it so later requests
+                    # do not walk into the same wall; the model may still be fine
+                    # on a different credential.
+                    await self._quota.reconcile(reservation, None)
+                    await self._keys.suspend(provider, model_id, key.alias)
+                    last_error = exc
+                    failovers += 1
                     logger.info(
-                        "provider_defect",
+                        "credential_suspended",
                         extra={
-                            "event": "provider_defect",
+                            "event": "credential_suspended",
+                            "key_alias": key.alias,
+                            "attempt": attempt,
+                        },
+                    )
+                    continue
+
+                except ProviderValidationError as exc:
+                    # Never retried: the provider will not accept this payload,
+                    # and a second attempt would fail identically. The
+                    # reservation is reconciled because the call did consume
+                    # quota.
+                    await self._quota.reconcile(reservation, None)
+                    if exc.context_length:
+                        # CONSTITUTION 8.2: degrade the model for requests of
+                        # this size rather than rediscovering the limit on every
+                        # one of them. Recorded in OUR token estimate, not the
+                        # provider's count -- different tokenizers are not
+                        # comparable.
+                        await self._breaker.record_failure(provider, model_id, estimated)
+                        logger.info(
+                            "model_degraded_for_large_context",
+                            extra={
+                                "event": "model_degraded_for_large_context",
+                                "key_alias": key.alias,
+                                "attempt": attempt,
+                                "estimated_tokens": estimated,
+                            },
+                        )
+                    last_error = exc
+                    raise
+
+                except (ProviderServerError, ProviderTimeoutError) as exc:
+                    await self._quota.reconcile(reservation, None)
+                    last_error = exc
+                    if not exc.retryable:
+                        # A defect, not overload: the same call will fail the
+                        # same way, and the retry spends quota to learn nothing
+                        # (A4 item 3). The provider's own signal decided this in
+                        # the adapter; the dispatcher only honours it.
+                        logger.info(
+                            "provider_defect",
+                            extra={
+                                "event": "provider_defect",
+                                "key_alias": key.alias,
+                                "attempt": attempt,
+                                "error_category": type(exc).__name__,
+                                "provider_code": exc.provider_code,
+                            },
+                        )
+                        raise
+                    failovers += 1
+                    logger.info(
+                        "provider_transient_fault",
+                        extra={
+                            "event": "provider_transient_fault",
                             "key_alias": key.alias,
                             "attempt": attempt,
                             "error_category": type(exc).__name__,
-                            "provider_code": exc.provider_code,
                         },
                     )
-                    raise
-                last_error = exc
-                failovers += 1
+                    if self._backoff and attempt < self._max_attempts:
+                        await asyncio.sleep(self._backoff)
+                    continue
+
+                actual_tok = _usage_from(response)
+                await self._quota.reconcile(reservation, actual_tok)
+                await self._keys.mark_used(key)
                 logger.info(
-                    "provider_transient_fault",
+                    "provider_responded",
                     extra={
-                        "event": "provider_transient_fault",
+                        "event": "provider_responded",
                         "key_alias": key.alias,
                         "attempt": attempt,
-                        "error_category": type(exc).__name__,
                     },
                 )
-                if self._backoff and attempt < self._max_attempts:
-                    await asyncio.sleep(self._backoff)
-                continue
+                self._observe(
+                    model_id=model_id,
+                    provider=provider,
+                    exc=None,
+                    response=response,
+                    latency_ms=(time.monotonic() - started) * 1000.0,
+                    request=request,
+                    reserved_tokens=estimated,
+                    actual_tokens=actual_tok,
+                    decision=decision,
+                )
+                return DispatchOutcome(
+                    response=response,
+                    attempts=attempt,
+                    key_aliases=tuple(aliases),
+                    failovers=failovers,
+                )
 
-            await self._quota.reconcile(reservation, _usage_from(response))
-            await self._keys.mark_used(key)
-            logger.info(
-                "provider_responded",
-                extra={"event": "provider_responded", "key_alias": key.alias, "attempt": attempt},
+            # The exit reason determines the status, and spec "Error Behaviour"
+            # draws a distinction that matters: a provider fault that survived
+            # its retries is reported as *that fault* (5xx -> 502, timeout ->
+            # 504, auth -> 401), because the client needs to know the upstream
+            # failed. `retries_exhausted` is reserved for the case where nothing
+            # was ever dispatched -- the attempt budget ran out before a fault --
+            # which is a 503 capacity signal.
+            if last_error is not None:
+                raise last_error
+            raise RetriesExhaustedError(
+                f"The {self._attempt_budget}s attempt budget elapsed before a dispatch "
+                f"could be made for model '{model_id}'."
             )
-            return DispatchOutcome(
-                response=response,
-                attempts=attempt,
-                key_aliases=tuple(aliases),
-                failovers=failovers,
-            )
-
-        # The exit reason determines the status, and spec "Error Behaviour" draws
-        # a distinction that matters: a provider fault that survived its retries
-        # is reported as *that fault* (5xx -> 502, timeout -> 504, auth -> 401),
-        # because the client needs to know the upstream failed. `retries_exhausted`
-        # is reserved for the case where nothing was ever dispatched -- the
-        # attempt budget ran out before a fault -- which is a 503 capacity signal.
-        if last_error is not None:
-            raise last_error
-        raise RetriesExhaustedError(
-            f"The {self._attempt_budget}s attempt budget elapsed before a dispatch "
-            f"could be made for model '{model_id}'."
-        )
+        except BaseException as exc:
+            # Exactly one terminal observation per dispatched request. Internal
+            # retries and key failovers are folded into this single outcome; a
+            # refusal before the first dispatch records nothing at all.
+            if dispatched:
+                client_aborted = isinstance(exc, (asyncio.CancelledError, GeneratorExit))
+                observed = exc if client_aborted else (last_error or exc)
+                self._observe(
+                    model_id=model_id,
+                    provider=provider,
+                    exc=observed,
+                    response=None,
+                    latency_ms=(time.monotonic() - started) * 1000.0,
+                    request=request,
+                    reserved_tokens=estimated,
+                    actual_tokens=None,
+                    decision=decision,
+                )
+            raise
 
     def _check_capacity(self, provider: str, model_id: str, estimated_tokens: int) -> None:
         """Refuse to dispatch when no capacity is available.

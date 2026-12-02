@@ -81,7 +81,7 @@ def test_shipped_config_declares_no_secret() -> None:
     document = yaml.safe_load(SHIPPED_CONFIG.read_text(encoding="utf-8"))
 
     assert isinstance(document, dict), "the shipped config is not a mapping"
-    unexpected_top = set(document) - {"models", "routing"}
+    unexpected_top = set(document) - {"models", "routing", "telemetry"}
     assert not unexpected_top, (
         f"the shipped config declares unexpected top-level keys {sorted(unexpected_top)}."
     )

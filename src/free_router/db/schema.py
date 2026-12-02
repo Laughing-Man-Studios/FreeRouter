@@ -16,7 +16,7 @@ to read, diff and paste into an issue.
 
 from __future__ import annotations
 
-from sqlalchemy import JSON, Boolean, Column, Float, Integer, MetaData, String, Table
+from sqlalchemy import JSON, Boolean, Column, Float, Index, Integer, MetaData, String, Table
 
 __all__ = [
     "cooldowns_table",
@@ -26,6 +26,8 @@ __all__ = [
     "models_table",
     "quota_windows_table",
     "request_logs_table",
+    "telemetry_aggregates_table",
+    "telemetry_observations_table",
 ]
 
 metadata = MetaData()
@@ -212,4 +214,63 @@ confusing 503 instead of the 401 that would diagnose it. The column is kept
 for inspection, not for enforcement -- and ``updated_at`` is what makes that
 inspection meaningful, since a suspension with no timestamp says only that it
 happened, not when.
+"""
+
+
+telemetry_aggregates_table = Table(
+    "telemetry_aggregates",
+    metadata,
+    Column("provider", String, primary_key=True),
+    Column("model_id", String, primary_key=True),
+    Column("latency_ms", Float, nullable=True),
+    Column("ttfb_ms", Float, nullable=True),
+    Column("success_rate", Float, nullable=True),
+    Column("tool_success_rate", Float, nullable=True),
+    Column("quota_error_ratio", Float, nullable=True),
+    Column("latency_samples", Integer, nullable=False),
+    Column("outcome_samples", Integer, nullable=False),
+    Column("tool_samples", Integer, nullable=False),
+    Column("quota_samples", Integer, nullable=False),
+    Column("latency_updated_at", String, nullable=True),
+    Column("ttfb_updated_at", String, nullable=True),
+    Column("outcome_updated_at", String, nullable=True),
+    Column("tool_updated_at", String, nullable=True),
+    Column("quota_updated_at", String, nullable=True),
+    Column("updated_at", String, nullable=False),
+)
+"""EWMA aggregate state per ``(provider, model_id)`` pair. One row per pair;
+upserted on every observation. Never pruned – represents the current estimate.
+
+Each metric carries its own last-update timestamp because observations update
+different subsets of metrics; a single shared clock would mis-age every metric
+but the most recent one after a restart.
+"""
+
+telemetry_observations_table = Table(
+    "telemetry_observations",
+    metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("created_at", String, nullable=False, index=True),
+    Column("provider", String, nullable=False),
+    Column("model_id", String, nullable=False),
+    Column("outcome", String, nullable=False),
+    Column("http_status", Integer, nullable=True),
+    Column("latency_ms", Float, nullable=True),
+    Column("ttfb_ms", Float, nullable=True),
+    Column("tool_requested", Boolean, nullable=False),
+    Column("tool_valid", Boolean, nullable=True),
+    Column("structured_requested", Boolean, nullable=False),
+    Column("structured_valid", Boolean, nullable=True),
+    Column("reserved_tokens", Integer, nullable=True),
+    Column("actual_tokens", Integer, nullable=True),
+    Column("decision", JSON, nullable=True),
+    Index(
+        "ix_telemetry_observations_provider_model_created_at",
+        "provider",
+        "model_id",
+        "created_at",
+    ),
+)
+"""Per-request telemetry observations. Metadata only – no prompt or completion text
+(CONSTITUTION §9.1). Pruned by age (``retention_days``) and count (``max_observations``).
 """
