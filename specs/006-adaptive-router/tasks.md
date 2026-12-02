@@ -1,7 +1,8 @@
 # Task Breakdown: M5 Adaptive Router
 
 **Feature ID:** `006-adaptive-router`
-**Issues:** #24 (epic), #39 (planning/design), #25 (telemetry collector), #26 (reliability feedback loop)
+**Issues:** #24 (epic), #39 (planning/design), #25 (telemetry collector),
+and #26 (reliability feedback loop), #107 (replay/defaults), #108 (verification)
 **Companion documents:** `spec.md` (contract), `plan.md` (approach)
 **ADRs:** 0012, 0013
 
@@ -9,9 +10,9 @@ Task numbering continues from M4, which ended at **T091**. M5 starts at **T092**
 Numbers are stable identifiers: a dropped task keeps its number and is marked
 dropped rather than recycled.
 
-Batch issues are **not** created yet. Batch 0 is covered by #39; Batches 1–4 are
-created as sub-issues of #24 when each batch starts, per `docs/SDD_WORKFLOW.md`
-§ 27. This document is the plan those issues are cut from, so a batch that changes
+Batch issues are created as sub-issues of #24 when each batch starts, per
+`docs/SDD_WORKFLOW.md` § 27: #25 (Batch 1), #26 (Batch 2), #107 (Batch 3) and #108 (Batch 4).
+This document is the plan those issues are cut from, so a batch that changes
 shape records the change here rather than only in the issue.
 
 ## Ordering Rationale
@@ -95,7 +96,7 @@ Batch 4  verification + report
 
 **Maps to GitHub Issue:** `#25 Latency, Error Rate & Tool Call Telemetry Collector`
 
-- [ ] **T093: Add the `telemetry` configuration block and validation.**
+- [x] **T093: Add the `telemetry` configuration block and validation.**
 
   `core/config.py`: `TelemetryConfig` with `half_life_seconds`, `min_samples`,
   `reliability_floor`, `retention_days`, `max_observations`; `Config.telemetry`
@@ -108,7 +109,7 @@ Batch 4  verification + report
   **A test asserts that no `telemetry` block leaves M4 scores unchanged**, so the
   switch is proven rather than asserted.
 
-- [ ] **T094: Create the telemetry tables and migration.**
+- [x] **T094: Create the telemetry tables and migration.**
 
   `db/schema.py`: `telemetry_aggregates` and `telemetry_observations` as specified
   in `plan.md` § *Data / Persistence Changes*. Migration `0004_telemetry.py` creates
@@ -120,7 +121,7 @@ Batch 4  verification + report
   columns and asserts that none is a text body for prompt, completion, tools or
   images.
 
-- [ ] **T095: Implement the EWMA and the estimate state.**
+- [x] **T095: Implement the EWMA and the estimate state.**
 
   `core/telemetry.py`: `Outcome`, `ObservedEstimate`, `EstimateState`, `decay()`.
   Four metrics per model — latency, completion success, tool-call validity, quota
@@ -132,7 +133,7 @@ Batch 4  verification + report
   the first observation directly. Unit tests cover half-life, long gaps, first
   value, and the floor boundary.
 
-- [ ] **T096: Implement the recorder, the queue and the writer.**
+- [x] **T096: Implement the recorder, the queue and the writer.**
 
   `core/telemetry.py`: `TelemetryRecorder.observe()` updates in-memory state
   synchronously and enqueues; `estimates_for()` returns a frozen value;
@@ -144,7 +145,7 @@ Batch 4  verification + report
   in-memory estimate authoritative. A test injects a failing writer and asserts the
   caller is unaffected.
 
-- [ ] **T097: Restore estimates at startup and enforce retention.**
+- [x] **T097: Restore estimates at startup and enforce retention.**
 
   Load `telemetry_aggregates` before traffic is served; skip a corrupt row with a
   warning that names provider/model. Do not replay observations into estimates.
@@ -153,7 +154,7 @@ Batch 4  verification + report
   `retention_days`, then the oldest rows beyond `max_observations`. Aggregates are
   never pruned. Tests cover age, count, and the no-op case.
 
-- [ ] **T098: Classify outcomes and structural validity.**
+- [x] **T098: Classify outcomes and structural validity.**
 
   `classify_failure(exc) -> Outcome` maps the existing exception types to
   `provider_error`, `rate_limited`, `timeout`, `transport_error`,
@@ -166,7 +167,7 @@ Batch 4  verification + report
   call is judged, not a partial one. Tests cover each outcome and each validity
   case, including the Gemini whole-call-in-one-delta shape.
 
-- [ ] **T099: Wire observation into both dispatch paths.**
+- [x] **T099: Wire observation into both dispatch paths.**
 
   `core/dispatch.py`: optional recorder; start a monotonic timer at entry and record
   one terminal observation in a `finally`. Internal retries and key failovers are

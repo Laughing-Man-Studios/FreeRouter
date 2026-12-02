@@ -56,6 +56,8 @@ class RouterBaseError(Exception):
     param: str | None = None
     provider_code: str | None = None
     retryable: bool = False
+    http_status: int | None = None
+    failure_kind: str | None = None
 
     def __init__(
         self,
@@ -66,6 +68,8 @@ class RouterBaseError(Exception):
         param: str | None = None,
         provider_code: str | None = None,
         retryable: bool | None = None,
+        http_status: int | None = None,
+        failure_kind: str | None = None,
     ) -> None:
         super().__init__(message)
         self.message = message
@@ -79,6 +83,10 @@ class RouterBaseError(Exception):
             self.provider_code = provider_code
         if retryable is not None:
             self.retryable = retryable
+        if http_status is not None:
+            self.http_status = http_status
+        if failure_kind is not None:
+            self.failure_kind = failure_kind
 
     def to_payload(self) -> dict[str, object]:
         """Render the OpenAI-compatible error envelope for this error.
@@ -225,6 +233,8 @@ class ProviderValidationError(ProviderBaseError):
         code: str | None = None,
         param: str | None = None,
         provider_code: str | None = None,
+        http_status: int | None = None,
+        failure_kind: str | None = None,
     ) -> None:
         super().__init__(
             message,
@@ -232,6 +242,8 @@ class ProviderValidationError(ProviderBaseError):
             code=code,
             param=param,
             provider_code=provider_code,
+            http_status=http_status,
+            failure_kind=failure_kind,
         )
         self.context_length = context_length
 
@@ -261,6 +273,8 @@ class ProviderRateLimitError(ProviderBaseError):
         code: str | None = None,
         param: str | None = None,
         provider_code: str | None = None,
+        http_status: int | None = None,
+        failure_kind: str | None = None,
     ) -> None:
         """Record the provider's own retry hint, when it gave one.
 
@@ -281,6 +295,8 @@ class ProviderRateLimitError(ProviderBaseError):
             code=code,
             param=param,
             provider_code=provider_code,
+            http_status=http_status,
+            failure_kind=failure_kind,
         )
         self.retry_after = retry_after
 
@@ -325,10 +341,37 @@ class ProviderServerError(ProviderBaseError):
     while a ``500`` from a provider bug will fail identically and cost another
     call to learn nothing (A4 item 3). The adapter sets it from the response it
     actually saw, which is the only place that can know.
+
+    ``http_status`` carries the provider's HTTP response code for telemetry
+    classification. ``failure_kind`` is a stable machine-readable label
+    (``transport_error``, ``invalid_response``) set by the adapter.
     """
 
     code = "provider_server_error"
     retryable = True
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        http_status: int | None = None,
+        failure_kind: str | None = None,
+        error_type: str | None = None,
+        code: str | None = None,
+        param: str | None = None,
+        provider_code: str | None = None,
+        retryable: bool | None = None,
+    ) -> None:
+        super().__init__(
+            message,
+            error_type=error_type,
+            code=code,
+            param=param,
+            provider_code=provider_code,
+            retryable=retryable,
+            http_status=http_status,
+            failure_kind=failure_kind,
+        )
 
 
 class ProviderTimeoutError(ProviderBaseError):

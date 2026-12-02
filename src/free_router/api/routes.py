@@ -159,8 +159,14 @@ async def chat_completions(
         normalized.model,
         capacity_probe=_capacity_probe(dispatcher),
     )
+    decision_dict: dict[str, Any] | None = None
     if target.selection == "auto":
         assert routing_decision is not None
+        decision_dict = {
+            "weights": routing_decision.weights.model_dump(),
+            "candidates": [c.model_dump() for c in routing_decision.candidates],
+            "selected": routing_decision.selected,
+        }
         logger.info(
             "routing_decision: requested 'free', selected '%s' with score %s",
             target.model.id,
@@ -217,6 +223,7 @@ async def chat_completions(
             normalized=effective_request,
             provider=provider,
             provider_id=provider_id,
+            decision=decision_dict,
         )
 
     # The context is opened here rather than inside the dispatcher so that every
@@ -226,7 +233,9 @@ async def chat_completions(
     # id, and CONSTITUTION 9.1 lists both as expected operational metadata.
     started = time.perf_counter()
     with log_context(model=target.model.id, provider=provider):
-        outcome = await dispatcher.dispatch(effective_request, provider, provider_id)
+        outcome = await dispatcher.dispatch(
+            effective_request, provider, provider_id, decision=decision_dict
+        )
         logger.info(
             "dispatch_completed",
             extra={
@@ -261,6 +270,7 @@ async def _stream_response(
     normalized: NormalizedRequest,
     provider: str,
     provider_id: str,
+    decision: dict[str, Any] | None = None,
 ) -> StreamingResponse:
     """Open an SSE response, or raise before any bytes are committed.
 
@@ -289,6 +299,7 @@ async def _stream_response(
             request=normalized,
             provider=provider,
             model_id=provider_id,
+            decision=decision,
         )
         logger.info(
             "dispatch_completed",
