@@ -110,7 +110,13 @@ def test_prompt_and_completion_fields_dropped(log_recorder: LogRecorder):
 
 
 def test_routing_decision_fields_allowed(log_recorder: LogRecorder):
-    """Routing decision telemetry passes through JsonFormatter (T089)."""
+    """Routing decision telemetry passes through JsonFormatter (T089, T102)."""
+    estimates_payload = {
+        "enabled": True,
+        "half_life_seconds": 3600.0,
+        "min_samples": 5,
+        "reliability_floor": 0.5,
+    }
     record = log_recorder.emit(
         "routing_decision",
         requested="free",
@@ -118,6 +124,7 @@ def test_routing_decision_fields_allowed(log_recorder: LogRecorder):
         score=0.783,
         contributions={"quality": 0.42, "tool_support": 0.3, "latency": 0.063},
         weights={"quality": 0.6, "tool_support": 0.3, "latency": 0.1},
+        estimates=estimates_payload,
         candidates=[{"model": "google/gemini-3.5-flash-lite", "score": 0.783}],
         excluded=[{"model": "test/model-b", "reason": "tools"}],
     )
@@ -126,6 +133,7 @@ def test_routing_decision_fields_allowed(log_recorder: LogRecorder):
     assert record["score"] == 0.783
     assert record["contributions"] == {"quality": 0.42, "tool_support": 0.3, "latency": 0.063}
     assert record["weights"] == {"quality": 0.6, "tool_support": 0.3, "latency": 0.1}
+    assert record["estimates"] == estimates_payload
     assert record["candidates"] == [{"model": "google/gemini-3.5-flash-lite", "score": 0.783}]
     assert record["excluded"] == [{"model": "test/model-b", "reason": "tools"}]
 

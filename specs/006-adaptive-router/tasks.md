@@ -191,7 +191,7 @@ database contains the expected rows with no payload. `make check` green.
 
 **Maps to GitHub Issue:** `#26 Dynamic Reliability & Quota Prediction Update Feedback Loop`
 
-- [ ] **T100: Read estimates in `score_model`.**
+- [x] **T100: Read estimates in `score_model`.**
 
   `core/routing.py`: `score_model(model, policy, estimates=None)`. `None` produces
   the M4 score exactly. `ModelScore` gains `base`, `multiplier` and `observed`;
@@ -201,7 +201,7 @@ database contains the expected rows with no payload. `make check` green.
   **A parity test asserts `estimates=None` is byte-for-byte the M4 score** for the
   existing M4 fixture set.
 
-- [ ] **T101: Apply the reliability multiplier and the latency source switch.**
+- [x] **T101: Apply the reliability multiplier and the latency source switch.**
 
   Compute `multiplier = floor + (1 - floor) * success_rate` when the outcome floor
   is met, else `1.0`. Use observed total latency when the latency floor is met, else
@@ -210,7 +210,7 @@ database contains the expected rows with no payload. `make check` green.
   Tests: zero success rate yields `floor`, not exclusion; recovery raises the
   multiplier; observed latency above the ceiling scores `0` and stays eligible.
 
-- [ ] **T102: Extend the decision record and the log allowlist.**
+- [x] **T102: Extend the decision record and the log allowlist.**
 
   `RoutingDecision` gains `estimates` (enabled, half-life, min samples, floor) and
   per-candidate `observed` (reliability, multiplier, latency, latency source,
@@ -219,7 +219,7 @@ database contains the expected rows with no payload. `make check` green.
   The record must satisfy `score == sum(contributions) * multiplier` and contain no
   content. A test parses the JSON log line and asserts both.
 
-- [ ] **T103: Wire the recorder into the route and prove explicit parity.**
+- [x] **T103: Wire the recorder into the route and prove explicit parity.**
 
   `api/routes.py` constructs the recorder during startup, passes the estimate lookup
   to `resolve_request`, and keeps the recorder on `app.state` for shutdown. Explicit

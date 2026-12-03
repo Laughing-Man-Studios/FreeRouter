@@ -32,11 +32,13 @@ from free_router.core.normalization import (
     to_openai_completion,
 )
 from free_router.core.routing import resolve_request
+from free_router.core.telemetry import TelemetryRecorder
 
 __all__ = [
     "chat_completions",
     "get_config",
     "get_dispatcher",
+    "get_telemetry_recorder",
     "resolve_model",
     "router",
 ]
@@ -60,6 +62,14 @@ def get_dispatcher(request: Request) -> Dispatcher:
     if a request constructed its own, defeating the whole quota reservation cycle.
     """
     return cast("Dispatcher", request.app.state.dispatcher)
+
+
+def get_telemetry_recorder(request: Request) -> TelemetryRecorder | None:
+    """Return the telemetry recorder built during startup, or None when disabled."""
+    return cast(
+        "TelemetryRecorder | None",
+        getattr(request.app.state, "telemetry_recorder", None),
+    )
 
 
 def resolve_model(config: Config, model: str) -> tuple[str, str]:
@@ -124,6 +134,7 @@ async def chat_completions(
     request: Request,
     config: Config = Depends(get_config),
     dispatcher: Dispatcher = Depends(get_dispatcher),
+    telemetry: TelemetryRecorder | None = Depends(get_telemetry_recorder),
 ) -> dict[str, Any] | StreamingResponse:
     """Handle an OpenAI-compatible chat completion request.
 
@@ -153,11 +164,13 @@ async def chat_completions(
     requirements = detect_requirements(payload, assumed_output=config.quota.output_token_assumption)
     normalized = normalize_chat_completion_request(payload)
 
+    estimate_lookup = telemetry.estimates_for if telemetry is not None else None
     target, routing_decision = resolve_request(
         config,
         requirements,
         normalized.model,
         capacity_probe=_capacity_probe(dispatcher),
+        estimate_lookup=estimate_lookup,
     )
     decision_dict: dict[str, Any] | None = None
     if target.selection == "auto":
@@ -178,6 +191,7 @@ async def chat_completions(
                 "score": routing_decision.score,
                 "contributions": routing_decision.contributions,
                 "weights": routing_decision.weights.model_dump(),
+                "estimates": routing_decision.estimates.model_dump(),
                 "candidates": [c.model_dump() for c in routing_decision.candidates],
                 "excluded": [e.model_dump() for e in routing_decision.excluded],
             },

@@ -47,6 +47,8 @@ _ALLOWED_EXTRA_FIELDS = (
     "weights",
     "candidates",
     "excluded",
+    # M5 Batch 2 adaptive scoring metadata (spec §9, T102)
+    "estimates",
 )
 """Operational telemetry fields permitted in a log record (CONSTITUTION 9.1)."""
 
