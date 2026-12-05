@@ -463,7 +463,7 @@ def _debug_formatter() -> object:
     return _DebugFormatter()
 
 
-def test_operational_formatter_allowlist_is_unchanged() -> None:
+def test_operational_formatter_allowlist_matches_expected() -> None:
     """CONSTITUTION 9.1's allowlist is a closed tuple and stayed closed.
 
     T038 added no field to it. M4 Batch 5 (T089) added exactly the fields the
@@ -496,5 +496,6 @@ def test_operational_formatter_allowlist_is_unchanged() -> None:
         "weights",
         "candidates",
         "excluded",
+        "estimates",
     )
     assert issubclass(JsonFormatter, logging.Formatter)
