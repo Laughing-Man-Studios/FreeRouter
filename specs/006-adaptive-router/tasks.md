@@ -236,7 +236,7 @@ green.
 
 ## Batch 3: Replay and Defaults
 
-- [ ] **T104: Implement the pure replay function.**
+- [x] **T104: Implement the pure replay function.**
 
   `telemetry/replay.py`: `replay(observations, settings) -> ReplayReport`. Sort by
   timestamp, run the same EWMA state machine as the recorder, and for each `free`
@@ -248,7 +248,7 @@ green.
   settings used, and the stated limitation. Tests use a hand-built sequence and
   assert the estimates match the recorder exactly.
 
-- [ ] **T105: Add the `python -m` entry point.**
+- [x] **T105: Add the `python -m` entry point.**
 
   `python -m free_router.telemetry.replay --db data/router.db --half-life 3600
   --min-samples 5 --floor 0.5 [--weights quality=0.6,tool_support=0.3,latency=0.1]`
@@ -259,7 +259,7 @@ green.
   **A test installs an HTTP transport that fails on use**, proving the harness
   cannot spend quota.
 
-- [ ] **T106: Evaluate the shipped defaults and record the result.**
+- [x] **T106: Evaluate the shipped defaults and record the result.**
 
   Run replay over the observations collected in Batch 1/2's live use and over the
   deterministic fake-provider sequence. Compare the shipped defaults against at
@@ -268,6 +268,54 @@ green.
 
   If a default changes, it changes in `config.yaml` and the reason is recorded. The
   formula does not change to fit the data.
+
+  **Result (2026-12-08).** Replay ranks each snapshot under the weights it recorded
+  (`weights_source: "stored"`); no weight override was passed for these runs.
+
+  1. **Live corpus reproducibility check (`data/router.db`, captured 2026-12-07, local-only / gitignored):**
+     - `uv run python -m free_router.telemetry.replay --db data/router.db`
+       replayed 6 observations (`5` `free` decision snapshots, `1` explicit-model row
+       with JSON `'null'` in `decision`, `0` malformed rows) over a 42.5s window
+       (`18:49:48Z`–`18:50:30Z`).
+     - Reproduced `telemetry_aggregates` identically: `google/gemini-3.5-flash-lite`
+       `latency_ms=5393.479296629943`, `ttfb_ms=670.7279580004979`,
+       `success_rate=1.0`, `tool_success_rate=1.0`,
+       `quota_error_ratio=0.498056237949424` (`6/6/1/6` samples).
+     - Caveat: `config.yaml` declares 1 model and all 6 live outcomes were `success`,
+       so this corpus validates aggregate reproducibility only and cannot measure
+       selection changes, demotion, recovery, or half-life sensitivity.
+  2. **Deterministic multi-model evaluation (`tests/test_telemetry_replay.py::_deterministic_multi_model_sequence`):**
+
+     | Policy | Changed Selections | Longest Demotion (s) | Rank Recovery (s) | EWMA Recovery (s) | Final Multiplier |
+     | :--- | ---: | ---: | ---: | ---: | ---: |
+     | Shipped (`hl=3600, min=5, floor=0.5, 0.6/0.3/0.1`) | 5 | 7200.0 | 6300.0 | 9900.0 | 0.9948 |
+     | `half_life=900` | 7 | 7800.0 | 4500.0 | 4500.0 | 1.0000 |
+     | `half_life=14400` | 0 | — | — | 13500.0 | 0.9658 |
+     | `floor=0.25` | 7 | 9900.0 | 8100.0 | 9900.0 | 0.9922 |
+     | `floor=0.75` | 0 | — | — | 9900.0 | 0.9974 |
+     | `min_samples=2` | 5 | 7200.0 | 6300.0 | 9900.0 | 0.9948 |
+     | `min_samples=10` | 3 | 5400.0 | 6300.0 | 9900.0 | 0.9948 |
+     | `weights=0.8/0.1/0.1` | 3 | 4500.0 | 4500.0 | 9900.0 | 0.9948 |
+     | `weights=0.4/0.3/0.3` | 4 | 5400.0 | 4500.0 | 9900.0 | 0.9948 |
+
+     `—` means the report emitted `null`: no demotion was observed, so there was no
+     rank recovery to measure. "Rank Recovery" is the canonical measure (time from
+     the end of the last failure burst to regaining neutral first place). "EWMA
+     Recovery" is supplementary: the time for the success-rate EWMA to reach the
+     report's `recovery_success_threshold` (0.90), which can occur without the model
+     ever losing first place.
+
+     **Decision:** Keep the shipped `config.yaml` defaults (`half_life_seconds: 3600`,
+     `min_samples: 5`, `reliability_floor: 0.5`, `weights: 0.60/0.30/0.10`).
+
+     **What this comparison does and does not show.** The sequence is hand-built and
+     its burst spacing was chosen so a 3600s half-life demotes within the window, so
+     the table is a sensitivity demonstration, not a measurement that 3600/0.5 is
+     optimal: the three settings move selections, demotion length and recovery in the
+     expected directions, and none of the alternatives is cleaner. The live corpus
+     cannot settle the question either (one model, 42.5s, all successes). The numbers
+     above are the evidence the milestone report may cite; they should be carried
+     into Batch 4 rather than presented as a tuning result from production traffic.
 
 **Batch 3 stop condition:** replay reproduces the live estimates, the defaults are
 justified with numbers, and no provider call is possible from the harness. `make
