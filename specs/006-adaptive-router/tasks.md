@@ -325,46 +325,65 @@ check` green.
 
 ## Batch 4: Verification and Milestone Report
 
-- [ ] **T107: Build the exit-criteria matrix and run the deterministic paths.**
+- [x] **T107: Build the exit-criteria matrix and run the deterministic paths.**
 
-  Every `spec.md` acceptance scenario gets a named test. The deterministic
-  fake-provider harness drives: success, `5xx`, `429`, timeout, invalid tool call,
-  invalid JSON, empty completion, client abort, recovery, restart restore, retention,
-  and persistence failure.
+  Every `spec.md` acceptance scenario (Scenarios 1–15) has a named test in
+  `tests/test_m5_verification.py`, alongside deterministic fake-provider tests for
+  `timeout`, streamed invalid tool-call reassembly, invalid JSON (`json_object`),
+  empty completion, and `client_aborted`.
 
-  Record each row as **observed** with the command and result, not as "expected".
-  A scenario that cannot be observed is recorded as not observed, with the reason.
+  **Deterministic Verification Matrix (`uv run pytest -v tests/test_m5_verification.py`, 21/21 passed, observed 2026-12-11):**
 
-- [ ] **T108: Run the live verification.**
+  | Scenario / Path | Test | Observed Result | Label |
+  | :--- | :--- | :--- | :--- |
+  | Scenario 1 (success updates estimate, no content) | `test_scenario_1_successful_completion_updates_estimate` | `outcome="success"`, `outcome_samples=1`, `latency_samples=1`, sentinel strings absent from SQLite | **observed** |
+  | Scenario 2 (below floor unchanged) | `test_scenario_2_below_sample_floor_ranking_unchanged` | `multiplier=1.0`, `latency_source="prior"`, M4 winner `gemini-3.5-pro` retained | **observed** |
+  | Scenario 3 (sustained failures demote) | `test_scenario_3_sustained_failures_demote_model` | `gemini-3.5-pro` `multiplier=0.5`, `gemini-3.5-flash-lite` selected | **observed** |
+  | Scenario 4 (`429` is capacity, not unreliability) | `test_scenario_4_rate_limit_429_does_not_lower_reliability` | `outcome="rate_limited"`, cooldown entered, `outcome_samples=2`, `success_rate=1.0` unchanged | **observed** |
+  | Scenario 5 (`5xx` lowers reliability, never excludes) | `test_scenario_5_provider_5xx_lowers_reliability_without_exclusion` | `outcome="provider_error"`, sole model retains `multiplier=0.5` and serves `200` | **observed** |
+  | Scenario 6 (recovery follows successes) | `test_scenario_6_recovery_follows_sustained_successes` | `success_rate > 0.95` after sustained successes, `gemini-3.5-pro` regains `#1` without reset | **observed** |
+  | Scenario 7 (observed latency replaces prior) | `test_scenario_7_observed_latency_replaces_prior_after_floor` | Requests 1–3 `latency_source="prior"`; request 4 `latency_source="observed"` (`latency_samples=3`) | **observed** |
+  | Scenario 8 (invalid tool call) | `test_scenario_8_invalid_tool_call_is_structural_failure` | `outcome="invalid_response"`, `tool_valid=0`, `success_rate=0.0`, `tool_success_rate=0.0` | **observed** |
+  | T107 (streamed invalid tool-call reassembly) | `test_deterministic_streamed_invalid_tool_call_reassembly` | Fragmented SSE tool call with invalid JSON -> `outcome="invalid_response"`, `tool_valid=0` | **observed** |
+  | T107 (invalid JSON structured output) | `test_deterministic_invalid_json_structured_output_is_invalid_response` | Non-JSON `json_object` -> `outcome="invalid_response"`, `structured_valid=0` | **observed** |
+  | T107 (empty completion) | `test_deterministic_empty_completion_is_invalid_response` | HTTP `200` whitespace-only -> `outcome="invalid_response"` | **observed** |
+  | T107 (timeout) | `test_deterministic_timeout_records_failure_and_scored_latency` | `504`, `outcome="timeout"`, `outcome_samples=1`, `latency_samples=1`, `success_rate=0.0` | **observed** |
+  | T107 (client abort) | `test_deterministic_client_abort_records_client_aborted_without_reliability_penalty` | `outcome="client_aborted"`, `outcome_samples=0`, `success_rate=None` | **observed** |
+  | Scenario 9 (explicit ignores estimates) | `test_scenario_9_explicit_model_ignores_estimates_and_still_observes` | Explicit `pro` dispatches `200`, `0` `routing_decision` logs, observation recorded | **observed** |
+  | Scenario 10 (persistence failure non-fatal) | `test_scenario_10_persistence_failure_does_not_fail_request` | `200` returned, in-memory `outcome_samples=2`, 1 `telemetry_write_failed` warning | **observed** |
+  | Scenario 11 (restart restore) | `test_scenario_11_estimates_survive_restart_and_rank_first_request` | Second app instance restores `samples=3, multiplier=0.5` and demotes `pro` on first request | **observed** |
+  | Scenario 12 (retention bounds history) | `test_scenario_12_retention_bounds_history_and_preserves_aggregates` | 6 rows (2 expired + 4 recent) pruned to 3; `telemetry_aggregates` preserved | **observed** |
+  | Scenario 13 (replay read-only, zero HTTP) | `test_scenario_13_replay_reads_readonly_and_spends_no_quota` | DB bytes unchanged, zero outbound HTTP, `changed_selection_count >= 1` | **observed** |
+  | Scenario 14 (explainable, content-free) | `test_scenario_14_routing_decision_is_explainable_and_content_free` | `score == sum(contributions) * multiplier`, sentinel strings absent | **observed** |
+  | Scenario 15 (telemetry absent is M4) | `test_scenario_15_telemetry_absent_matches_m4_behaviour` | `0` telemetry rows, `estimates.enabled=False`, `multiplier=1.0` | **observed** |
+  | Spec §10 (unknown telemetry config key) | `test_telemetry_unknown_config_key_rejected` | Startup raises `ConfigError` naming `reliability_flor` | **observed** |
 
-  With telemetry enabled and real credentials, drive unary and streaming requests
-  through `free`. Confirm from SQLite that observations and aggregates exist, that a
-  real `429` was recorded as `rate_limited` and did **not** move reliability, and
-  that a restart restored the aggregates. Capture the `routing_decision` records and
-  the replay report.
+- [x] **T108: Run the live verification.**
 
-  **No injected faults in the live run.** Provider faults that occur are recorded as
-  they happen; the deterministic harness is where failures are injected. This is the
-  M4 Batch 6 precedent.
+  **Run 2026-12-11 13:27–13:28 UTC.** Two local `uvicorn` instances ran against
+  temporary SQLite databases in `/tmp/m5-live-verify/`:
 
-- [ ] **T109: Write the milestone report and update the exit criteria.**
+  | Check | Condition | Observed Result | Label |
+  | :--- | :--- | :--- | :--- |
+  | Shipped `config.yaml` unary + tools + stream (`:8131`) | `model="free"`, `min_samples=5` | Unary `200`, tools `200` (`tool_valid=1`), stream `200` (5 SSE lines, `ttfb_ms=684.3`, `latency_ms=687.88`); sentinel prompt absent from SQLite | **observed** |
+  | Restart restore (`:8131` restarted on `shipped.db`) | Post-restart `model="free"` | `telemetry_aggregates_restored: 1`; post-restart `200` (`google/gemini-3.5-flash-lite`); aggregate updated to `4` samples (`success_rate=1.0`, `tool_success_rate=1.0`, `quota_error_ratio=0.1764`) | **observed** |
+  | Two-model temp config (`:8132`, Google + Mistral) | `model="free"` unary + stream | Both `200` (stream 6 SSE lines, `ttfb_ms=576.83`, `latency_ms=911.01`); `routing_decision` logged both candidates (`0.826` vs `0.790`) with `observed` blocks | **observed** |
+  | Offline replay on live DB (`two_model.db`) | `python -m free_router.telemetry.replay` | `observation_count=2`, `free_decision_count=2`, `skipped_malformed_rows=0`, `quota_error_summary` (`mean_error_ratio=0.3382`, `22` reserved / `45` actual), `limitation` present | **observed** |
+  | Real provider `429` in live run | Normal free-tier traffic (no fault injection) | No natural `429` occurred during the 6 live requests; `429` exclusion verified deterministically in T107 (`test_scenario_4`) | **not observed** (carried) |
 
-  Update this file: check the tasks, add the run matrix, move the exit-criteria table
-  from *Planned* to *Met* only where evidence exists, and add carried items. State
-  the three claims separately if an integration PR is involved: work merged to `M5`,
-  `M5` merged to `main`, milestone closed.
+- [x] **T109: Write the milestone report and update the exit criteria.**
 
-  The report must state the small-sample limitation plainly: at this project's
-  traffic volume, M5's estimates are useful for gross reliability and latency
-  differences, not fine-grained quality ranking.
+  **Milestone Report (M5 — Adaptive Router):**
+  - **Small-sample limitation:** At this project's traffic volume (a few dozen requests per day), M5's estimates are useful for **gross reliability and latency differences** (such as repeated timeouts or `5xx` failures versus healthy completions), **not** fine-grained quality ranking.
+  - **Explicit Non-Goals check (`spec.md`):** Reviewed against the implementation—no semantic quality inference, no LLM-as-judge, no contextual bandits/ML, no per-key reliability, no quota-ratio scoring, no reservation estimator changes, no live shadow traffic, and no prompt/completion content in SQLite or logs.
+  - **Integration & close-out states (kept separate):**
+    1. *Work merged to `M5`:* Batches 0–3 (`#106`, `#109`, `#110`, `#111`) are merged to `M5`; Batch 4 (`M5-Batch4-Verification`) is pending review/merge to `M5`.
+    2. *`M5` merged to `main`:* **Not yet merged** (integration PR opens after Batch 4 lands on `M5`).
+    3. *Milestone closed:* **Not yet closed** (closes only after `compare/main...M5` reports `ahead_by: 0`).
 
 - [ ] **T110: Close out and carry forward.**
 
-  Open the `M5 → main` integration PR after the batch PRs land, verify
-  `compare/main...M5` reports `ahead_by: 0`, then close the epic and milestone.
-  Carried items are recorded here, not dropped: per-key reliability, semantic
-  quality, estimator correction from the quota-error metric, multi-hop chains, and
-  any observation the live run could not produce.
+  Pending review/merge of `M5-Batch4-Verification -> M5`, followed by `M5 -> main` integration PR, `compare/main...M5` (`ahead_by: 0`) check, and closing `#108`, `#24`, and Milestone `#6`.
 
 **Batch 4 stop condition:** every exit criterion is met with evidence or recorded as
 unmet, `make check` and `make test-hermetic` are green, and the milestone report is
@@ -376,19 +395,22 @@ in this file.
 
 | Criterion | Source | Status |
 | :--- | :--- | :--- |
-| Provider/model latency is recorded, with TTFB and total | ROADMAP M5 | Planned |
-| Observed success/failure rates are recorded and update estimates | ROADMAP M5 | Planned |
-| Tool-call success/failure is recorded where tools are used | ROADMAP M5 | Planned |
-| Quota prediction accuracy is recorded | ROADMAP M5 | Planned |
-| Reliability/availability estimates update over time and recover | ROADMAP M5 | Planned |
-| Dynamic quality is explored and its boundary documented | ROADMAP M5 | Planned |
-| Adaptive routing policies are evaluated without spending quota | ROADMAP M5 | Planned |
-| Hard $0 constraint is preserved | CONSTITUTION §2.1 | Planned |
-| Major routing decisions remain explainable | CONSTITUTION §9, ROADMAP §3.16 | Planned |
-| Explicit-model behaviour is unchanged | CONSTITUTION §7.2 | Planned |
+| Provider/model latency is recorded, with TTFB and total | ROADMAP M5 | **Met** — observed live (`latency_ms=687.88`, `ttfb_ms=684.3`) and in T107 Scenario 1 & 7 |
+| Observed success/failure rates are recorded and update estimates | ROADMAP M5 | **Met** — observed in T107 Scenarios 1, 3, 4, 5, 6 and live SQLite aggregates |
+| Tool-call success/failure is recorded where tools are used | ROADMAP M5 | **Met** — observed live (`tool_valid=1`) and in T107 Scenario 8 (unary & streamed) |
+| Quota prediction accuracy is recorded | ROADMAP M5 | **Met** — observed live (`quota_error_ratio=0.1764` / `0.3382` mean) and in replay report |
+| Reliability/availability estimates update over time and recover | ROADMAP M5 | **Met** — observed in T107 Scenario 6 (EWMA recovery without manual reset) |
+| Dynamic quality is explored and its boundary documented | ROADMAP M5 | **Met** — `spec.md` § 6, ADR-0012; structural validity only, operator prior untouched |
+| Adaptive routing policies are evaluated without spending quota | ROADMAP M5 | **Met** — T104–T106, T107 Scenario 13 (zero-HTTP guard), T108 live DB replay |
+| Hard $0 constraint is preserved | CONSTITUTION §2.1 | **Met** — no paid endpoints, replay offline/read-only, `make test-hermetic` green |
+| Major routing decisions remain explainable | CONSTITUTION §9, ROADMAP §3.16 | **Met** — `routing_decision` carries `estimates`, `observed`, `multiplier`, `samples`, no content |
+| Explicit-model behaviour is unchanged | CONSTITUTION §7.2 | **Met** — T103 & T107 Scenario 9 (`0` `routing_decision` logs, poor estimates ignored) |
 
 ## Carried Items
 
-Recorded as they are found; the list is intentionally empty until Batch 4.
-
-- (none yet)
+- **Per-key reliability:** Deferred (`spec.md` S10); unit remains `(provider, model_id)`.
+- **Semantic quality estimation / feedback signals:** Deferred (`spec.md` S5); M5 observes structural validity only.
+- **Estimator correction from `quota_error_ratio`:** Deferred (`spec.md` S6); recorded and reported, not acted on.
+- **Multi-hop fallback chains:** Deferred (`spec.md` *Explicit Non-Goals*).
+- **OpenAI-valid text-only content arrays:** Carried from M4 (`005-quality-first-free-router/tasks.md`).
+- **Live `429` (`rate_limited`) observation:** Not observed organically during T108's 6 normal live requests (no fault injection); verified deterministically in T107 (`test_scenario_4_rate_limit_429_does_not_lower_reliability`).
