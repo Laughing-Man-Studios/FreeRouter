@@ -396,6 +396,18 @@ class ModelConfig(BaseModel):
         return self
 
 
+class TelemetryConfig(BaseModel):
+    """Operational telemetry and EWMA estimator settings (M5, spec §10)."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    half_life_seconds: float = Field(default=3600.0, gt=0, allow_inf_nan=False)
+    min_samples: int = Field(default=5, ge=1)
+    reliability_floor: float = Field(default=0.5, ge=0.0, le=1.0, allow_inf_nan=False)
+    retention_days: int = Field(default=30, ge=1)
+    max_observations: int = Field(default=10_000, ge=1)
+
+
 class QuotaConfig(BaseModel):
     """Router-wide quota behaviour shared by every provider."""
 
@@ -574,6 +586,11 @@ class Config(BaseSettings):
 
     Streaming (Batch 5) supersedes this: an incremental read needs a per-chunk
     bound, not a per-response one.
+    """
+    telemetry: TelemetryConfig | None = None
+    """Operational telemetry settings (M5, spec §10).
+
+    Presence enables collection; omission means exact M4 behaviour.
     """
     owned_by: str = "free-router"
     """The deployment owner reported by ``GET /v1/models`` (clarification B5).

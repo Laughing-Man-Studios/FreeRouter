@@ -226,7 +226,8 @@ class MistralAdapter:
                     yield chunk
         except SSEDecodeError as exc:
             raise ProviderServerError(
-                "The upstream provider returned a stream event that could not be decoded."
+                "The upstream provider returned a stream event that could not be decoded.",
+                failure_kind="invalid_response",
             ) from exc
         except (httpx.TimeoutException, TimeoutError) as exc:
             # A mid-stream silence is a timeout, not a server fault: the provider
@@ -234,7 +235,10 @@ class MistralAdapter:
             # separately so the pre-delivery status is 504 rather than 502.
             raise ProviderTimeoutError("The upstream provider stream stalled.") from exc
         except httpx.HTTPError as exc:
-            raise ProviderServerError("The upstream provider stream failed.") from exc
+            raise ProviderServerError(
+                "The upstream provider stream failed.",
+                failure_kind="transport_error",
+            ) from exc
 
     async def _send(
         self,
@@ -287,7 +291,10 @@ class MistralAdapter:
                     "error_category": "provider_transport_error",
                 },
             )
-            raise ProviderServerError("The upstream provider could not be reached.") from exc
+            raise ProviderServerError(
+                "The upstream provider could not be reached.",
+                failure_kind="transport_error",
+            ) from exc
         except TimeoutError as exc:
             # asyncio.timeout raises the builtin TimeoutError, which is what the
             # strict header budget trips. It is not an httpx exception, so it
@@ -331,12 +338,14 @@ class MistralAdapter:
             decoded: Any = json.loads(raw)
         except (ValueError, UnicodeDecodeError) as exc:
             raise ProviderServerError(
-                "The upstream provider returned a response that could not be decoded."
+                "The upstream provider returned a response that could not be decoded.",
+                failure_kind="invalid_response",
             ) from exc
 
         if not isinstance(decoded, dict):
             raise ProviderServerError(
-                "The upstream provider returned an unexpected response shape."
+                "The upstream provider returned an unexpected response shape.",
+                failure_kind="invalid_response",
             )
         return decoded
 
@@ -555,15 +564,27 @@ def from_mistral_response(raw: dict[str, Any], provider_model_id: str) -> Normal
     """
     choices = raw.get("choices") or []
     if not choices:
-        raise ProviderServerError("The upstream provider returned no completion choices.")
+        raise ProviderServerError(
+            "The upstream provider returned no completion choices.",
+            http_status=200,
+            failure_kind="invalid_response",
+        )
 
     choice = choices[0]
     if not isinstance(choice, dict):
-        raise ProviderServerError("The upstream provider returned an unexpected response shape.")
+        raise ProviderServerError(
+            "The upstream provider returned an unexpected response shape.",
+            http_status=200,
+            failure_kind="invalid_response",
+        )
 
     message = choice.get("message")
     if not isinstance(message, dict):
-        raise ProviderServerError("The upstream provider returned a choice without a message.")
+        raise ProviderServerError(
+            "The upstream provider returned a choice without a message.",
+            http_status=200,
+            failure_kind="invalid_response",
+        )
 
     raw_tool_calls = message.get("tool_calls")
     tool_calls: list[ToolCall] | None = None
@@ -674,11 +695,13 @@ async def _raise_for_status(response: httpx.Response) -> httpx.Response:
             "The upstream provider is rate limiting this key.",
             retry_after=parse_retry_after_seconds(response.headers),
             provider_code=provider_code,
+            http_status=status,
         )
     if status in (401, 403):
         raise ProviderAuthError(
             "The upstream provider rejected the API credentials.",
             provider_code=provider_code,
+            http_status=status,
         )
     if 400 <= status < 500:
         # 422 is included here: Mistral's OpenAPI spec documents it as a
@@ -689,6 +712,7 @@ async def _raise_for_status(response: httpx.Response) -> httpx.Response:
             f"The upstream provider rejected the request with status {status}.",
             context_length=body_indicates_context_length_error(raw),
             provider_code=provider_code,
+            http_status=status,
         )
     # Mistral supplies no in-body retryable signal, so the status is the signal:
     # 502/503/504 mean "busy", 500 means the service is broken and a retry will
@@ -697,6 +721,8 @@ async def _raise_for_status(response: httpx.Response) -> httpx.Response:
         f"The upstream provider returned status {status}.",
         provider_code=provider_code,
         retryable=status in _RETRYABLE_SERVER_STATUSES,
+        http_status=status,
+        failure_kind="server_error",
     )
 
 

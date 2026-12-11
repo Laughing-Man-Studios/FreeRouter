@@ -8,6 +8,7 @@ and producing an explainable RoutingDecision record before dispatch.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
@@ -30,8 +31,12 @@ from free_router.core.exceptions import (
     StreamingUnsupportedError,
     UnsupportedModelError,
 )
+from free_router.core.telemetry import ObservedEstimate
 
 __all__ = [
+    "CandidateObserved",
+    "EstimateLookup",
+    "EstimatePolicyRecord",
     "Exclusion",
     "FREE_MODEL_ID",
     "ModelScore",
@@ -46,6 +51,12 @@ __all__ = [
 FREE_MODEL_ID: Literal["free"] = "free"
 """The router-controlled virtual model identifier. Case-sensitive."""
 
+DEFAULT_RELIABILITY_FLOOR = 0.5
+"""Fallback reliability floor when telemetry policy is not configured (spec §4)."""
+
+EstimateLookup = Callable[[str, str], ObservedEstimate | None]
+"""Returns current observed estimates for ``(provider, provider_id)``, or None."""
+
 
 class ModelScore(BaseModel):
     """The computed score for an eligible model under a routing policy."""
@@ -53,10 +64,37 @@ class ModelScore(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     total: float
+    base: float
+    multiplier: float
     contributions: dict[str, float]
     """Weighted contribution of each dimension, divided by total weights."""
     components: dict[str, float]
     """Raw unweighted normalized components in [0.0, 1.0]."""
+    observed: ObservedEstimate | None = None
+
+
+class CandidateObserved(BaseModel):
+    """Observed telemetry inputs that produced a candidate's score (M5, spec §9)."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    reliability: float
+    multiplier: float
+    latency_ms: float
+    latency_source: Literal["observed", "prior"]
+    samples: int
+    latency_samples: int
+
+
+class EstimatePolicyRecord(BaseModel):
+    """Telemetry estimator policy active for a routing decision (M5, spec §9)."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    enabled: bool
+    half_life_seconds: float | None = None
+    min_samples: int | None = None
+    reliability_floor: float | None = None
 
 
 class RankedCandidate(BaseModel):
@@ -66,7 +104,9 @@ class RankedCandidate(BaseModel):
 
     model: str
     score: float
+    contributions: dict[str, float]
     components: dict[str, float]
+    observed: CandidateObserved
 
 
 class Exclusion(BaseModel):
@@ -80,7 +120,7 @@ class Exclusion(BaseModel):
 
 
 class RoutingDecision(BaseModel):
-    """Explainability record emitted for every auto-selection (spec §6)."""
+    """Explainability record emitted for every auto-selection (spec §6, M5 spec §9)."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -89,11 +129,18 @@ class RoutingDecision(BaseModel):
     score: float
     contributions: dict[str, float]
     weights: RoutingWeights
+    estimates: EstimatePolicyRecord
     candidates: tuple[RankedCandidate, ...]
     excluded: tuple[Exclusion, ...]
 
 
-def score_model(model: ModelConfig, policy: RoutingConfig) -> ModelScore | None:
+def score_model(
+    model: ModelConfig,
+    policy: RoutingConfig,
+    estimates: ObservedEstimate | None = None,
+    *,
+    reliability_floor: float = DEFAULT_RELIABILITY_FLOOR,
+) -> ModelScore | None:
     """Score a candidate model under a routing policy.
 
     Returns ``None`` when the model does not declare routing priors (spec R10).
@@ -102,6 +149,11 @@ def score_model(model: ModelConfig, policy: RoutingConfig) -> ModelScore | None:
     - quality_component = quality / 100
     - tool_component = 1 if supports_tools is usable and true, else 0 (assumed counts as 0)
     - latency_component = max(0, 1 - latency_ms / latency_ceiling_ms)
+
+    When ``estimates`` is provided and meets the per-metric sample floors:
+    - observed total latency replaces the operator latency prior;
+    - a bounded reliability multiplier ``floor + (1 - floor) * success_rate``
+      is applied to the weighted base score, clamped to ``[0, 1]``.
     """
     if model.routing is None:
         return None
@@ -117,7 +169,12 @@ def score_model(model: ModelConfig, policy: RoutingConfig) -> ModelScore | None:
         else 0.0
     )
 
-    latency_comp = max(0.0, 1.0 - (model.routing.latency_ms / policy.latency_ceiling_ms))
+    if estimates is not None and estimates.has_latency:
+        assert estimates.latency_ms is not None
+        latency_ms = estimates.latency_ms
+    else:
+        latency_ms = float(model.routing.latency_ms)
+    latency_comp = max(0.0, 1.0 - (latency_ms / policy.latency_ceiling_ms))
 
     weights = policy.weights
     w_total = weights.quality + weights.tool_support + weights.latency
@@ -125,10 +182,23 @@ def score_model(model: ModelConfig, policy: RoutingConfig) -> ModelScore | None:
     c_quality = (weights.quality * quality_comp) / w_total
     c_tool = (weights.tool_support * tool_comp) / w_total
     c_latency = (weights.latency * latency_comp) / w_total
-    total = c_quality + c_tool + c_latency
+    base = c_quality + c_tool + c_latency
+
+    if estimates is not None and estimates.has_reliability:
+        assert estimates.success_rate is not None
+        reliability = max(0.0, min(1.0, estimates.success_rate))
+        multiplier = max(0.0, min(1.0, reliability_floor + (1.0 - reliability_floor) * reliability))
+    else:
+        multiplier = 1.0
+
+    total = (
+        base if multiplier == 1.0 and 0.0 <= base <= 1.0 else max(0.0, min(1.0, base * multiplier))
+    )
 
     return ModelScore(
         total=total,
+        base=base,
+        multiplier=multiplier,
         contributions={
             "quality": c_quality,
             "tool_support": c_tool,
@@ -139,6 +209,7 @@ def score_model(model: ModelConfig, policy: RoutingConfig) -> ModelScore | None:
             "tool_support": tool_comp,
             "latency": latency_comp,
         },
+        observed=estimates,
     )
 
 
@@ -205,11 +276,52 @@ def _capacity_reason(error: RouterBaseError) -> str:
     return "no_quota"
 
 
+def _candidate_observed(model: ModelConfig, score: ModelScore) -> CandidateObserved:
+    """Build the explainability record for one candidate's observed inputs."""
+    assert model.routing is not None
+    est = score.observed
+    has_rel = est is not None and est.has_reliability
+    has_lat = est is not None and est.has_latency
+    reliability = (
+        round(max(0.0, min(1.0, est.success_rate)), 3)
+        if (has_rel and est is not None and est.success_rate is not None)
+        else 1.0
+    )
+    latency_ms = (
+        round(est.latency_ms, 3)
+        if (has_lat and est is not None and est.latency_ms is not None)
+        else float(model.routing.latency_ms)
+    )
+    return CandidateObserved(
+        reliability=reliability,
+        multiplier=round(score.multiplier, 3),
+        latency_ms=latency_ms,
+        latency_source="observed" if has_lat else "prior",
+        # Spec §9: below the per-metric floor the record says so with zero samples,
+        # because no observed value produced the score.
+        samples=est.outcome_samples if (has_rel and est is not None) else 0,
+        latency_samples=est.latency_samples if (has_lat and est is not None) else 0,
+    )
+
+
+def _estimate_policy_record(config: Config) -> EstimatePolicyRecord:
+    """Build the top-level estimator policy summary for RoutingDecision."""
+    if config.telemetry is not None:
+        return EstimatePolicyRecord(
+            enabled=True,
+            half_life_seconds=config.telemetry.half_life_seconds,
+            min_samples=config.telemetry.min_samples,
+            reliability_floor=config.telemetry.reliability_floor,
+        )
+    return EstimatePolicyRecord(enabled=False)
+
+
 def select_model(
     config: Config,
     requirements: RequestRequirements,
     *,
     capacity_probe: CapacityProbe | None = None,
+    estimate_lookup: EstimateLookup | None = None,
 ) -> tuple[Target, RoutingDecision]:
     """Select the highest-scoring eligible model for a 'free' request.
 
@@ -282,7 +394,22 @@ def select_model(
             continue
 
         # 4. Ranking: score every survivor.
-        score = score_model(model, config.routing)
+        reliability_floor = (
+            config.telemetry.reliability_floor
+            if config.telemetry is not None
+            else DEFAULT_RELIABILITY_FLOOR
+        )
+        estimates = (
+            estimate_lookup(model.provider, model.provider_id)
+            if estimate_lookup is not None
+            else None
+        )
+        score = score_model(
+            model,
+            config.routing,
+            estimates,
+            reliability_floor=reliability_floor,
+        )
         assert score is not None
         candidates_with_scores.append((idx, model, score))
 
@@ -322,7 +449,9 @@ def select_model(
         RankedCandidate(
             model=m.id,
             score=round(s.total, 3),
+            contributions={k: round(v, 3) for k, v in s.contributions.items()},
             components={k: round(v, 3) for k, v in s.components.items()},
+            observed=_candidate_observed(m, s),
         )
         for m, s in ranked
     )
@@ -333,6 +462,7 @@ def select_model(
         score=round(winner_score.total, 3),
         contributions={k: round(v, 3) for k, v in winner_score.contributions.items()},
         weights=config.routing.weights,
+        estimates=_estimate_policy_record(config),
         candidates=ranked_candidates,
         excluded=tuple(excluded),
     )
@@ -353,6 +483,7 @@ def resolve_request(
     requested_model: str,
     *,
     capacity_probe: CapacityProbe | None = None,
+    estimate_lookup: EstimateLookup | None = None,
 ) -> tuple[Target, RoutingDecision | None]:
     """Single resolution entry point for both unary and streaming routes (spec §1, plan Part 3).
 
@@ -375,4 +506,9 @@ def resolve_request(
             param="model",
         )
 
-    return select_model(config, requirements, capacity_probe=capacity_probe)
+    return select_model(
+        config,
+        requirements,
+        capacity_probe=capacity_probe,
+        estimate_lookup=estimate_lookup,
+    )

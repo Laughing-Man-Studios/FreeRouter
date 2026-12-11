@@ -273,7 +273,8 @@ class GoogleAdapter:
             # A malformed event is an upstream fault, so it joins the rest of the
             # provider failures rather than escaping as a decode error.
             raise ProviderServerError(
-                "The upstream provider returned a stream event that could not be decoded."
+                "The upstream provider returned a stream event that could not be decoded.",
+                failure_kind="invalid_response",
             ) from exc
         except (httpx.TimeoutException, TimeoutError) as exc:
             # A mid-stream silence is a timeout, not a server fault: the provider
@@ -281,7 +282,10 @@ class GoogleAdapter:
             # separately so the pre-delivery status is 504 rather than 502.
             raise ProviderTimeoutError("The upstream provider stream stalled.") from exc
         except httpx.HTTPError as exc:
-            raise ProviderServerError("The upstream provider stream failed.") from exc
+            raise ProviderServerError(
+                "The upstream provider stream failed.",
+                failure_kind="transport_error",
+            ) from exc
 
     async def _send(
         self,
@@ -348,7 +352,10 @@ class GoogleAdapter:
                     "error_category": "provider_transport_error",
                 },
             )
-            raise ProviderServerError("The upstream provider could not be reached.") from exc
+            raise ProviderServerError(
+                "The upstream provider could not be reached.",
+                failure_kind="transport_error",
+            ) from exc
         except TimeoutError as exc:
             # asyncio.timeout raises the builtin TimeoutError, which is what
             # the strict header budget trips. It is not an httpx exception, so
@@ -392,12 +399,14 @@ class GoogleAdapter:
             decoded: Any = json.loads(raw)
         except (ValueError, UnicodeDecodeError) as exc:
             raise ProviderServerError(
-                "The upstream provider returned a response that could not be decoded."
+                "The upstream provider returned a response that could not be decoded.",
+                failure_kind="invalid_response",
             ) from exc
 
         if not isinstance(decoded, dict):
             raise ProviderServerError(
-                "The upstream provider returned an unexpected response shape."
+                "The upstream provider returned an unexpected response shape.",
+                failure_kind="invalid_response",
             )
         return decoded
 
@@ -786,7 +795,11 @@ def from_gemini_response(raw: dict[str, Any], provider_model_id: str) -> Normali
     """
     candidates = raw.get("candidates") or []
     if not candidates:
-        raise ProviderServerError("The upstream provider returned no completion candidates.")
+        raise ProviderServerError(
+            "The upstream provider returned no completion candidates.",
+            http_status=200,
+            failure_kind="invalid_response",
+        )
 
     candidate = candidates[0]
     parts = (candidate.get("content") or {}).get("parts") or []
@@ -894,6 +907,7 @@ def _raise_for_status_sync(
         raise ProviderAuthError(
             "The upstream provider rejected the API credentials.",
             provider_code=provider_code,
+            http_status=status,
         )
     if status == 429:
         # A rate limit is a capacity signal, not a malformed request. Mapping it
@@ -908,6 +922,7 @@ def _raise_for_status_sync(
             "The upstream provider is rate limiting this key.",
             retry_after=parse_retry_after_seconds(headers) or _retry_info_seconds(envelope),
             provider_code=provider_code,
+            http_status=status,
         )
     if status == 400:
         # Google reports an invalid API key as 400 INVALID_ARGUMENT rather than
@@ -919,17 +934,20 @@ def _raise_for_status_sync(
             raise ProviderAuthError(
                 "The upstream provider rejected the API credentials.",
                 provider_code=provider_code,
+                http_status=status,
             )
         raise ProviderValidationError(
             "The upstream provider rejected the request payload.",
             context_length=body_indicates_context_length_error(raw),
             provider_code=provider_code,
+            http_status=status,
         )
     if 400 <= status < 500:
         raise ProviderValidationError(
             f"The upstream provider rejected the request with status {status}.",
             context_length=body_indicates_context_length_error(raw),
             provider_code=provider_code,
+            http_status=status,
         )
     # A 5xx is retryable *only* when it reads as overload rather than a defect
     # (A4 item 3). Retrying a provider bug spends another call and learns
@@ -939,6 +957,8 @@ def _raise_for_status_sync(
         provider_code=provider_code,
         retryable=status in _RETRYABLE_SERVER_STATUSES
         or provider_code in _RETRYABLE_GOOGLE_STATUSES,
+        http_status=status,
+        failure_kind="server_error",
     )
 
 

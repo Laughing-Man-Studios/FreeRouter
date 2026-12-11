@@ -33,7 +33,13 @@ import uuid
 from collections.abc import AsyncIterator
 from typing import Any
 
-from free_router.core.normalization import FinishReason, NormalizedChunk, TokenUsage
+from free_router.core.normalization import (
+    FinishReason,
+    NormalizedChunk,
+    NormalizedResponse,
+    TokenUsage,
+    ToolCall,
+)
 
 __all__ = ["DONE_EVENT", "StreamRenderer", "openai_chunk"]
 
@@ -140,6 +146,9 @@ class StreamRenderer:
         self.finish_reason: FinishReason | None = None
         self.usage: TokenUsage | None = None
         self._usage_emitted = False
+        self._content_fragments: list[str] = []
+        self._tool_call_deltas: dict[int, dict[str, Any]] = {}
+        self.terminal_event: bool = False
 
     async def events(self, chunks: AsyncIterator[NormalizedChunk]) -> AsyncIterator[str]:
         """Render chunks as SSE events, ending with ``data: [DONE]``.
@@ -173,13 +182,36 @@ class StreamRenderer:
                     if "id" in tc_dict and "type" not in tc_dict:
                         tc_dict["type"] = "function"
                     tool_calls_payload.append(tc_dict)
+
+                    # Reassembly tracking for telemetry
+                    idx = tc.index
+                    if idx not in self._tool_call_deltas:
+                        self._tool_call_deltas[idx] = {
+                            "id": tc.id or "",
+                            "name": "",
+                            "arguments": "",
+                            "extra_content": tc.extra_content,
+                        }
+                    curr = self._tool_call_deltas[idx]
+                    if tc.id:
+                        curr["id"] = tc.id
+                    if tc.extra_content:
+                        curr["extra_content"] = tc.extra_content
+                    if tc.function:
+                        if "name" in tc.function and tc.function["name"]:
+                            curr["name"] += tc.function["name"]
+                        if "arguments" in tc.function and tc.function["arguments"]:
+                            curr["arguments"] += tc.function["arguments"]
+
                 yield _sse(self._chunk({"tool_calls": tool_calls_payload}))
 
             if chunk.delta:
+                self._content_fragments.append(chunk.delta)
                 yield _sse(self._chunk({"content": chunk.delta}))
 
             if chunk.finish_reason is not None:
                 self.finish_reason = chunk.finish_reason
+                self.terminal_event = True
                 usage = self.usage if not self._usage_emitted else None
                 yield _sse(self._chunk({}, finish_reason=chunk.finish_reason, usage=usage))
                 self._usage_emitted = usage is not None
@@ -221,6 +253,37 @@ class StreamRenderer:
             self._usage_emitted = True
 
         yield DONE_EVENT
+
+    def reassembled_response(self, model_used: str) -> NormalizedResponse | None:
+        """Synthesize a NormalizedResponse from stream chunks for telemetry validation."""
+        if not self.delivered:
+            return None
+
+        content = "".join(self._content_fragments) if self._content_fragments else None
+        tool_calls: list[ToolCall] | None = None
+        if self._tool_call_deltas:
+            tool_calls = []
+            for idx in sorted(self._tool_call_deltas.keys()):
+                tc_data = self._tool_call_deltas[idx]
+                tool_calls.append(
+                    ToolCall(
+                        id=tc_data["id"] or f"call_{idx}",
+                        type="function",
+                        function={
+                            "name": tc_data["name"],
+                            "arguments": tc_data["arguments"],
+                        },
+                        extra_content=tc_data["extra_content"],
+                    )
+                )
+
+        return NormalizedResponse(
+            content=content,
+            model_used=model_used,
+            finish_reason=self.finish_reason or "stop",
+            usage=self.usage,
+            tool_calls=tool_calls,
+        )
 
     def _chunk(
         self,

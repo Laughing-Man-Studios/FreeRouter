@@ -33,6 +33,7 @@ import logging
 import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
+from typing import Any
 
 import httpx
 
@@ -53,7 +54,14 @@ from free_router.core.exceptions import (
     StreamingUnsupportedError,
 )
 from free_router.core.logging import log_context
-from free_router.core.normalization import NormalizedChunk, NormalizedRequest
+from free_router.core.normalization import NormalizedChunk, NormalizedRequest, NormalizedResponse
+from free_router.core.telemetry import (
+    Observation,
+    Outcome,
+    check_structural_validity,
+    classify_completion,
+    structured_output_requested,
+)
 from free_router.keys.manager import KeyRef
 from free_router.providers.base import build_adapter
 from free_router.quota.estimation import estimate_input_tokens
@@ -93,6 +101,7 @@ async def start_stream(
     request: NormalizedRequest,
     provider: str,
     model_id: str,
+    decision: dict[str, Any] | None = None,
 ) -> PreparedStream:
     """Open a streamed completion, retrying anything that happens before delivery.
 
@@ -136,186 +145,281 @@ async def start_stream(
     aliases: list[str] = []
     failovers = 0
     last_error: RouterBaseError | None = None
+    dispatched = False
     loop = asyncio.get_running_loop()
     deadline = loop.time() + policy.attempt_budget_seconds
+    started = time.monotonic()
 
-    for attempt in range(1, policy.max_attempts + 1):
-        _check_capacity(dispatcher, provider, model_id, estimate)
+    try:
+        for attempt in range(1, policy.max_attempts + 1):
+            _check_capacity(dispatcher, provider, model_id, estimate)
 
-        if loop.time() >= deadline:
-            break
+            if loop.time() >= deadline:
+                break
 
-        selection = await dispatcher.key_manager.select(provider, model_id)
-        if selection.key is None:
-            if last_error is not None:
-                raise last_error
-            raise NoAvailableCapacityError(
-                f"No eligible credential is available for model '{model_id}'."
-            )
-
-        key = selection.key
-        aliases.append(key.alias)
-        reservation = await dispatcher.quota.reserve(provider, model_id, estimate)
-        if reservation is None:
-            if last_error is not None:
-                raise RetriesExhaustedError(
-                    "Quota was exhausted while retrying after an upstream fault."
-                ) from last_error
-            raise NoAvailableCapacityError(f"No quota remains for model '{model_id}'.")
-
-        logger.info(
-            "provider_dispatched",
-            extra={
-                "event": "provider_dispatched",
-                "key_alias": key.alias,
-                "selection_reason": selection.reason.value,
-                "attempt": attempt,
-                "stream": True,
-            },
-        )
-
-        chunks = adapter.stream_chat_completion(request, model_id, key)
-
-        try:
-            first = await anext(chunks)
-        except StopAsyncIteration:
-            # Zero chunks. A 200 with nothing in it is a provider fault, and
-            # because nothing was written it is still retryable -- this is the
-            # distinction ADR-0007 calls "not after stream start".
-            await dispatcher.quota.reconcile(reservation, None)
-            last_error = ProviderServerError("The upstream provider returned an empty stream.")
-            failovers += 1
-            logger.info(
-                "provider_empty_stream",
-                extra={
-                    "event": "provider_empty_stream",
-                    "key_alias": key.alias,
-                    "attempt": attempt,
-                },
-            )
-            if policy.backoff_seconds and attempt < policy.max_attempts:
-                await asyncio.sleep(policy.backoff_seconds)
-            continue
-        except ProviderRateLimitError as exc:
-            await dispatcher.quota.reconcile(reservation, None)
-            await dispatcher.cooldown.enter(
-                provider, model_id, provider_hint=exc.retry_after, reason="rate_limited"
-            )
-            # Same verdict as the unary path, from the same function: a client
-            # that falls back to streaming must not be told a different story
-            # about the same upstream 429.
-            daily = is_daily_cap(dispatcher.quota, provider, model_id, exc)
-            if daily:
-                exc = ProviderDailyQuotaExhaustedError(
-                    f"Model '{model_id}' has exhausted its daily request budget.",
-                    retry_after=exc.retry_after,
-                    provider_code=exc.provider_code,
+            selection = await dispatcher.key_manager.select(provider, model_id)
+            if selection.key is None:
+                if last_error is not None:
+                    raise last_error
+                raise NoAvailableCapacityError(
+                    f"No eligible credential is available for model '{model_id}'."
                 )
+
+            key = selection.key
+            aliases.append(key.alias)
+            reservation = await dispatcher.quota.reserve(provider, model_id, estimate)
+            if reservation is None:
+                if last_error is not None:
+                    raise RetriesExhaustedError(
+                        "Quota was exhausted while retrying after an upstream fault."
+                    ) from last_error
+                raise NoAvailableCapacityError(f"No quota remains for model '{model_id}'.")
+
             logger.info(
-                "provider_rate_limited",
+                "provider_dispatched",
                 extra={
-                    "event": "provider_rate_limited",
+                    "event": "provider_dispatched",
                     "key_alias": key.alias,
-                    "attempt": attempt,
-                    "retry_after": exc.retry_after,
-                    "limit_scope": "daily" if daily else "burst",
-                    "stream": True,
-                },
-            )
-            raise exc
-        except ProviderAuthError as exc:
-            await dispatcher.quota.reconcile(reservation, None)
-            await dispatcher.key_manager.suspend(provider, model_id, key.alias)
-            last_error = exc
-            failovers += 1
-            logger.info(
-                "credential_suspended",
-                extra={
-                    "event": "credential_suspended",
-                    "key_alias": key.alias,
+                    "selection_reason": selection.reason.value,
                     "attempt": attempt,
                     "stream": True,
                 },
             )
-            continue
-        except ProviderValidationError as exc:
-            await dispatcher.quota.reconcile(reservation, None)
-            if exc.context_length:
-                await dispatcher.breaker.record_failure(provider, model_id, estimate)
+
+            chunks = adapter.stream_chat_completion(request, model_id, key)
+
+            dispatched = True
+            try:
+                first = await anext(chunks)
+            except StopAsyncIteration:
+                # Zero chunks. A 200 with nothing in it is a provider fault, and
+                # because nothing was written it is still retryable -- this is
+                # the distinction ADR-0007 calls "not after stream start".
+                await dispatcher.quota.reconcile(reservation, None)
+                last_error = ProviderServerError(
+                    "The upstream provider returned an empty stream.",
+                    http_status=200,
+                    failure_kind="invalid_response",
+                )
+                failovers += 1
                 logger.info(
-                    "model_degraded_for_large_context",
+                    "provider_empty_stream",
                     extra={
-                        "event": "model_degraded_for_large_context",
+                        "event": "provider_empty_stream",
                         "key_alias": key.alias,
                         "attempt": attempt,
-                        "estimated_tokens": estimate,
+                    },
+                )
+                if policy.backoff_seconds and attempt < policy.max_attempts:
+                    await asyncio.sleep(policy.backoff_seconds)
+                continue
+            except ProviderRateLimitError as exc:
+                await dispatcher.quota.reconcile(reservation, None)
+                await dispatcher.cooldown.enter(
+                    provider, model_id, provider_hint=exc.retry_after, reason="rate_limited"
+                )
+                # Same verdict as the unary path, from the same function: a
+                # client that falls back to streaming must not be told a
+                # different story about the same upstream 429.
+                daily = is_daily_cap(dispatcher.quota, provider, model_id, exc)
+                if daily:
+                    exc = ProviderDailyQuotaExhaustedError(
+                        f"Model '{model_id}' has exhausted its daily request budget.",
+                        retry_after=exc.retry_after,
+                        provider_code=exc.provider_code,
+                    )
+                last_error = exc
+                logger.info(
+                    "provider_rate_limited",
+                    extra={
+                        "event": "provider_rate_limited",
+                        "key_alias": key.alias,
+                        "attempt": attempt,
+                        "retry_after": exc.retry_after,
+                        "limit_scope": "daily" if daily else "burst",
                         "stream": True,
                     },
                 )
-            raise
-        except (ProviderServerError, ProviderTimeoutError) as exc:
-            await dispatcher.quota.reconcile(reservation, None)
-            if not exc.retryable:
+                raise exc
+            except ProviderAuthError as exc:
+                await dispatcher.quota.reconcile(reservation, None)
+                await dispatcher.key_manager.suspend(provider, model_id, key.alias)
+                last_error = exc
+                failovers += 1
                 logger.info(
-                    "provider_defect",
+                    "credential_suspended",
                     extra={
-                        "event": "provider_defect",
+                        "event": "credential_suspended",
+                        "key_alias": key.alias,
+                        "attempt": attempt,
+                        "stream": True,
+                    },
+                )
+                continue
+            except ProviderValidationError as exc:
+                await dispatcher.quota.reconcile(reservation, None)
+                if exc.context_length:
+                    await dispatcher.breaker.record_failure(provider, model_id, estimate)
+                    logger.info(
+                        "model_degraded_for_large_context",
+                        extra={
+                            "event": "model_degraded_for_large_context",
+                            "key_alias": key.alias,
+                            "attempt": attempt,
+                            "estimated_tokens": estimate,
+                            "stream": True,
+                        },
+                    )
+                last_error = exc
+                raise
+            except (ProviderServerError, ProviderTimeoutError) as exc:
+                await dispatcher.quota.reconcile(reservation, None)
+                last_error = exc
+                if not exc.retryable:
+                    logger.info(
+                        "provider_defect",
+                        extra={
+                            "event": "provider_defect",
+                            "key_alias": key.alias,
+                            "attempt": attempt,
+                            "error_category": type(exc).__name__,
+                            "provider_code": exc.provider_code,
+                            "stream": True,
+                        },
+                    )
+                    raise
+                failovers += 1
+                logger.info(
+                    "provider_transient_fault",
+                    extra={
+                        "event": "provider_transient_fault",
                         "key_alias": key.alias,
                         "attempt": attempt,
                         "error_category": type(exc).__name__,
-                        "provider_code": exc.provider_code,
                         "stream": True,
                     },
                 )
-                raise
-            last_error = exc
-            failovers += 1
+                if policy.backoff_seconds and attempt < policy.max_attempts:
+                    await asyncio.sleep(policy.backoff_seconds)
+                continue
+
+            # A chunk arrived, so the response is committed from here on.
             logger.info(
-                "provider_transient_fault",
+                "provider_responded",
                 extra={
-                    "event": "provider_transient_fault",
+                    "event": "provider_responded",
                     "key_alias": key.alias,
                     "attempt": attempt,
-                    "error_category": type(exc).__name__,
                     "stream": True,
+                    "first_chunk": True,
                 },
             )
-            if policy.backoff_seconds and attempt < policy.max_attempts:
-                await asyncio.sleep(policy.backoff_seconds)
-            continue
+            return _prepared(
+                dispatcher=dispatcher,
+                first=first,
+                rest=chunks,
+                reservation=reservation,
+                estimate=estimate,
+                key=key,
+                request=request,
+                provider=provider,
+                model_id=model_id,
+                attempts=attempt,
+                failovers=failovers,
+                aliases=aliases,
+                ttfb_ms=(time.monotonic() - started) * 1000.0,
+                decision=decision,
+                start_time=started,
+            )
 
-        # A chunk arrived, so the response is committed from here on.
-        logger.info(
-            "provider_responded",
-            extra={
-                "event": "provider_responded",
-                "key_alias": key.alias,
-                "attempt": attempt,
-                "stream": True,
-                "first_chunk": True,
-            },
+        if last_error is not None:
+            raise last_error
+        raise RetriesExhaustedError(
+            f"The {policy.attempt_budget_seconds}s attempt budget elapsed before a dispatch "
+            f"could be made for model '{model_id}'."
         )
-        return _prepared(
-            dispatcher=dispatcher,
-            first=first,
-            rest=chunks,
-            reservation=reservation,
-            estimate=estimate,
-            key=key,
-            request=request,
-            provider=provider,
-            model_id=model_id,
-            attempts=attempt,
-            failovers=failovers,
-            aliases=aliases,
-        )
+    except BaseException as exc:
+        if dispatched:
+            client_aborted = isinstance(exc, (asyncio.CancelledError, GeneratorExit))
+            observed = exc if client_aborted else (last_error or exc)
+            _record_observation(
+                dispatcher,
+                request=request,
+                provider=provider,
+                model_id=model_id,
+                decision=decision,
+                exc=observed,
+                response=None,
+                terminal_event=False,
+                latency_ms=(time.monotonic() - started) * 1000.0,
+                ttfb_ms=None,
+                reserved_tokens=estimate,
+                actual_tokens=None,
+            )
+        raise
 
-    if last_error is not None:
-        raise last_error
-    raise RetriesExhaustedError(
-        f"The {policy.attempt_budget_seconds}s attempt budget elapsed before a dispatch "
-        f"could be made for model '{model_id}'."
-    )
+
+def _record_observation(
+    dispatcher: Dispatcher,
+    *,
+    request: NormalizedRequest,
+    provider: str,
+    model_id: str,
+    decision: dict[str, Any] | None,
+    exc: BaseException | None,
+    response: NormalizedResponse | None,
+    terminal_event: bool,
+    latency_ms: float,
+    ttfb_ms: float | None,
+    reserved_tokens: int | None,
+    actual_tokens: int | None,
+) -> None:
+    """Record the one terminal observation for a streamed request.
+
+    Never raises: telemetry must not be able to alter the bytes a client sees.
+    """
+    if dispatcher.telemetry is None:
+        return
+    try:
+        tool_requested = bool(request.tools)
+        structured_requested = structured_output_requested(request.response_format)
+        # A delivered-then-failed stream has no usable completion to judge.
+        validity_response = response if exc is None else None
+        tool_valid, structured_valid = check_structural_validity(
+            validity_response, tool_requested, structured_requested
+        )
+        outcome: Outcome
+        http_status: int | None
+        if exc is None and (response is None or not terminal_event):
+            # A stream that ends without a terminal event is truncated, even
+            # though nothing raised and the provider returned HTTP 200.
+            outcome, http_status = Outcome.INVALID_RESPONSE, 200
+        else:
+            outcome, http_status = classify_completion(
+                exc=exc,
+                response=response,
+                tool_requested=tool_requested,
+                structured_requested=structured_requested,
+            )
+        dispatcher.telemetry.observe(
+            Observation(
+                provider=provider,
+                model_id=model_id,
+                outcome=outcome,
+                latency_ms=latency_ms,
+                ttfb_ms=ttfb_ms,
+                http_status=http_status,
+                tool_requested=tool_requested,
+                tool_valid=tool_valid,
+                structured_requested=structured_requested,
+                structured_valid=structured_valid,
+                reserved_tokens=reserved_tokens,
+                actual_tokens=actual_tokens,
+                decision=decision,
+            )
+        )
+    except Exception:
+        logger.exception("telemetry_observe_failed", extra={"event": "telemetry_observe_failed"})
 
 
 def _prepared(
@@ -332,6 +436,9 @@ def _prepared(
     attempts: int,
     failovers: int,
     aliases: list[str],
+    ttfb_ms: float,
+    decision: dict[str, Any] | None,
+    start_time: float,
 ) -> PreparedStream:
     """Wrap a primed iterator in the reservation settlement it must perform."""
     renderer = StreamRenderer(model=request.model)
@@ -346,6 +453,11 @@ def _prepared(
         key=key,
         provider=provider,
         attempts=attempts,
+        request=request,
+        model_id=model_id,
+        ttfb_ms=ttfb_ms,
+        decision=decision,
+        start_time=start_time,
     )
     return PreparedStream(
         events=events,
@@ -368,6 +480,11 @@ async def _settled_events(
     key: KeyRef,
     provider: str,
     attempts: int,
+    request: NormalizedRequest,
+    model_id: str,
+    ttfb_ms: float,
+    decision: dict[str, Any] | None,
+    start_time: float,
 ) -> AsyncIterator[str]:
     """Render the stream and settle its reservation exactly once.
 
@@ -383,6 +500,7 @@ async def _settled_events(
     """
     started = time.perf_counter()
     completed = False
+    interrupted_exc: BaseException | None = None
     # The generator runs after the handler has returned, so the handler's
     # log_context has already unwound by the time it emits anything. Rebinding
     # it here keeps stream_interrupted and stream_settled attributable.
@@ -391,7 +509,8 @@ async def _settled_events(
             async for event in renderer.events(_chain(first, rest)):
                 yield event
             completed = True
-        except RouterBaseError as exc:
+        except (RouterBaseError, asyncio.CancelledError, GeneratorExit) as exc:
+            interrupted_exc = exc
             # After delivery the only honest options are "stop" and "stop".
             # Sending [DONE] would claim success, and re-dispatching would splice
             # a second provider's answer onto the first (ADR-0007).
@@ -405,8 +524,12 @@ async def _settled_events(
                     "attempt": attempts,
                 },
             )
+            if not isinstance(exc, RouterBaseError):
+                raise
         finally:
-            await dispatcher.quota.reconcile(reservation, _usage_total(renderer))
+            actual_tok = _usage_total(renderer)
+            await dispatcher.quota.reconcile(reservation, actual_tok)
+            tot_latency_ms = (time.monotonic() - start_time) * 1000.0
             logger.info(
                 "stream_settled",
                 extra={
@@ -415,12 +538,27 @@ async def _settled_events(
                     "completed": completed,
                     "stream": True,
                     "estimated_tokens": estimate,
-                    "reported_tokens": _usage_total(renderer),
+                    "reported_tokens": actual_tok,
                     "latency_ms": round((time.perf_counter() - started) * 1000, 3),
                 },
             )
             if completed:
                 await dispatcher.key_manager.mark_used(key)
+
+            _record_observation(
+                dispatcher,
+                request=request,
+                provider=provider,
+                model_id=model_id,
+                decision=decision,
+                exc=interrupted_exc,
+                response=renderer.reassembled_response(model_id),
+                terminal_event=renderer.terminal_event,
+                latency_ms=tot_latency_ms,
+                ttfb_ms=ttfb_ms,
+                reserved_tokens=estimate,
+                actual_tokens=actual_tok,
+            )
 
 
 async def _chain(

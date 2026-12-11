@@ -910,3 +910,377 @@ def test_routing_decision_record_carries_no_payload_content(
     assert "SECRET_TOOL_DESCRIPTION" not in serialised
     assert "messages" not in record
     assert "tools" not in record
+
+
+# ==============================================================================
+# M5 Batch 2: Adaptive Reliability Scoring & Decision Explainability (T100–T103)
+# ==============================================================================
+
+
+def test_score_model_parity_with_none_and_below_floor_estimates() -> None:
+    """T100: None or below-floor estimates produce byte-for-byte M4 scores."""
+    from free_router.core.telemetry import ObservedEstimate
+
+    policy = RoutingConfig(
+        weights=RoutingWeights(quality=0.60, tool_support=0.30, latency=0.10),
+        latency_ceiling_ms=5000,
+    )
+    model = _make_model("test/model-a", quality=75, latency_ms=1200, tools=True)
+    m4_score = score_model(model, policy)
+    assert m4_score is not None
+    assert m4_score.base == m4_score.total
+    assert m4_score.multiplier == 1.0
+    assert m4_score.observed is None
+
+    below_floor = ObservedEstimate(
+        latency_ms=4500.0,
+        success_rate=0.0,
+        latency_samples=4,
+        outcome_samples=4,
+        min_samples=5,
+    )
+    gated_score = score_model(model, policy, below_floor, reliability_floor=0.5)
+    assert gated_score is not None
+    assert gated_score.total == m4_score.total
+    assert gated_score.base == m4_score.base
+    assert gated_score.multiplier == 1.0
+    assert gated_score.contributions == m4_score.contributions
+    assert gated_score.components == m4_score.components
+    assert gated_score.observed == below_floor
+
+
+@pytest.mark.parametrize(
+    ("quality", "latency_ms", "tools", "expected"),
+    [
+        (70, 1000, True, 0.80),
+        (90, 1200, False, 0.616),
+        (80, 6000, True, 0.78),
+        (0, 5000, True, 0.30),
+        (100, 1, True, 0.99998),
+    ],
+)
+def test_score_model_m4_parity_table(
+    quality: int, latency_ms: int, tools: bool, expected: float
+) -> None:
+    """T100: estimates=None reproduces the M4 fixture set byte-for-byte.
+
+    Each row is one of the M4 scoring fixtures. A below-floor estimate must leave
+    the score, base, contributions and components bit-identical to the M4 result.
+    """
+    from free_router.core.telemetry import ObservedEstimate
+
+    policy = RoutingConfig(
+        weights=RoutingWeights(quality=0.60, tool_support=0.30, latency=0.10),
+        latency_ceiling_ms=5000,
+    )
+    model = _make_model("test/model-a", quality=quality, latency_ms=latency_ms, tools=tools)
+    below_floor = ObservedEstimate(
+        latency_ms=4000.0,
+        success_rate=0.0,
+        latency_samples=4,
+        outcome_samples=4,
+        min_samples=5,
+    )
+
+    m4_score = score_model(model, policy)
+    gated_score = score_model(model, policy, below_floor)
+    assert m4_score is not None
+    assert gated_score is not None
+    assert m4_score.total == pytest.approx(expected, abs=1e-6)
+    assert gated_score.total == m4_score.total
+    assert gated_score.base == m4_score.base
+    assert gated_score.multiplier == 1.0
+    assert gated_score.contributions == m4_score.contributions
+    assert gated_score.components == m4_score.components
+
+
+def test_score_model_reliability_multiplier_bounded_and_recovers() -> None:
+    """T101: Zero success rate yields floor (never excludes); recovery raises multiplier."""
+    from free_router.core.telemetry import ObservedEstimate
+
+    policy = RoutingConfig(
+        weights=RoutingWeights(quality=0.60, tool_support=0.30, latency=0.10),
+        latency_ceiling_ms=5000,
+    )
+    model = _make_model("test/model-a", quality=80, latency_ms=1000, tools=True)
+
+    failed = ObservedEstimate(success_rate=0.0, outcome_samples=5, min_samples=5)
+    s_failed = score_model(model, policy, failed, reliability_floor=0.5)
+    assert s_failed is not None
+    assert s_failed.multiplier == pytest.approx(0.5)
+    assert s_failed.total == pytest.approx(s_failed.base * 0.5)
+    assert 0.0 <= s_failed.total <= 1.0
+
+    recovering = ObservedEstimate(success_rate=0.6, outcome_samples=8, min_samples=5)
+    s_rec = score_model(model, policy, recovering, reliability_floor=0.5)
+    assert s_rec is not None
+    assert s_rec.multiplier == pytest.approx(0.8)
+    assert s_rec.total > s_failed.total
+
+    healthy = ObservedEstimate(success_rate=1.0, outcome_samples=12, min_samples=5)
+    s_healthy = score_model(model, policy, healthy, reliability_floor=0.5)
+    assert s_healthy is not None
+    assert s_healthy.multiplier == pytest.approx(1.0)
+    assert s_healthy.total == pytest.approx(s_healthy.base)
+
+
+def test_score_model_observed_latency_switch_and_ceiling_eligibility() -> None:
+    """T101: Observed latency replaces prior only after latency floor; >ceiling stays eligible."""
+    from free_router.core.telemetry import ObservedEstimate
+
+    policy = RoutingConfig(
+        weights=RoutingWeights(quality=0.60, tool_support=0.30, latency=0.10),
+        latency_ceiling_ms=5000,
+    )
+    model = _make_model("test/model-a", quality=80, latency_ms=1000, tools=True)
+
+    # Latency floor met (5 >= 5), outcome floor NOT met (2 < 5):
+    # latency switches to observed (6000 > ceiling -> 0.0), multiplier remains 1.0.
+    est = ObservedEstimate(
+        latency_ms=6000.0,
+        success_rate=0.0,
+        latency_samples=5,
+        outcome_samples=2,
+        min_samples=5,
+    )
+    score = score_model(model, policy, est, reliability_floor=0.5)
+    assert score is not None
+    assert score.components["latency"] == 0.0
+    assert score.contributions["latency"] == 0.0
+    assert score.multiplier == 1.0
+    assert score.total == pytest.approx(score.base)
+
+
+def test_select_model_higher_base_demoted_by_poor_reliability() -> None:
+    """T101: A higher-base model with poor reliability loses to a lower-base healthy model."""
+    from free_router.core.config import TelemetryConfig
+    from free_router.core.telemetry import ObservedEstimate
+
+    policy = RoutingConfig(
+        weights=RoutingWeights(quality=0.60, tool_support=0.30, latency=0.10),
+        latency_ceiling_ms=5000,
+    )
+    model_a = _make_model("test/model-a", quality=95, latency_ms=500, tools=True).model_copy(
+        update={"provider_id": "model-a"}
+    )
+    model_b = _make_model("test/model-b", quality=70, latency_ms=1000, tools=True).model_copy(
+        update={"provider_id": "model-b"}
+    )
+    cfg = Config(models=[model_a, model_b], routing=policy, telemetry=TelemetryConfig())
+
+    estimates = {
+        (model_a.provider, model_a.provider_id): ObservedEstimate(
+            success_rate=0.0,
+            outcome_samples=10,
+            latency_samples=10,
+            latency_ms=500.0,
+            min_samples=5,
+        ),
+        (model_b.provider, model_b.provider_id): ObservedEstimate(
+            success_rate=1.0,
+            outcome_samples=10,
+            latency_samples=10,
+            latency_ms=1000.0,
+            min_samples=5,
+        ),
+    }
+    target, decision = resolve_request(
+        cfg,
+        _make_req(),
+        FREE_MODEL_ID,
+        estimate_lookup=lambda p, m: estimates.get((p, m)),
+    )
+    assert target.model.id == "test/model-b"
+    assert decision is not None
+    assert decision.selected == "test/model-b"
+    assert decision.estimates.enabled is True
+    assert decision.estimates.reliability_floor == 0.5
+    by_model = {c.model: c for c in decision.candidates}
+    assert by_model["test/model-a"].observed.multiplier == 0.5
+    assert by_model["test/model-a"].observed.latency_source == "observed"
+    assert by_model["test/model-b"].observed.multiplier == 1.0
+    assert by_model["test/model-b"].score > by_model["test/model-a"].score
+
+
+@respx.mock
+def test_routing_decision_json_log_and_app_wiring_end_to_end(
+    write_config, set_api_key, tmp_path, monkeypatch
+) -> None:
+    """T102 & T103: Route wires recorder into resolve_request; explicit path stays M4."""
+    pro_url = f"{GOOGLE_API_BASE}/v1beta/models/gemini-3.5-pro:generateContent"
+    yaml_text = (
+        _routing_yaml()
+        + "telemetry:\n"
+        + "  half_life_seconds: 3600\n"
+        + "  min_samples: 2\n"
+        + "  reliability_floor: 0.5\n"
+        + "  retention_days: 30\n"
+        + "  max_observations: 1000\n"
+        + "models:\n"
+        + _model_yaml(
+            "google/gemini-3.5-pro", provider_id="gemini-3.5-pro", quality=95, latency_ms=500
+        )
+        + _model_yaml("google/gemini-3.5-flash-lite", quality=70, latency_ms=1000)
+    )
+    pro_route = respx.post(pro_url).mock(return_value=httpx.Response(500, text="upstream fault"))
+    flash_route = respx.post(GENERATE_URL).mock(return_value=httpx.Response(200, json=GEMINI_RESP))
+    app = _app_with_config(write_config, set_api_key, tmp_path, monkeypatch, yaml_text)
+
+    recorder = LogRecorder()
+    root = logging.getLogger()
+    try:
+        with TestClient(app) as test_client:
+            root.addHandler(recorder.handler)
+            root.setLevel(logging.INFO)
+
+            # Drive 2 explicit failures on gemini-3.5-pro to meet min_samples=2.
+            for _ in range(2):
+                r = test_client.post(
+                    "/v1/chat/completions",
+                    json={
+                        "model": "google/gemini-3.5-pro",
+                        "messages": [{"role": "user", "content": "SECRET_EXPLICIT_PROMPT"}],
+                    },
+                )
+                assert r.status_code == 502
+
+            # Now 'free' should demote gemini-3.5-pro and select gemini-3.5-flash-lite.
+            free_resp = test_client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "free",
+                    "messages": [{"role": "user", "content": "SECRET_FREE_PROMPT"}],
+                },
+            )
+            assert free_resp.status_code == 200
+            assert free_resp.json()["model"] == "google/gemini-3.5-flash-lite"
+
+            # Explicit request for degraded gemini-3.5-pro still targets pro
+            # (no fallback, no decision).
+            explicit_after = test_client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "google/gemini-3.5-pro",
+                    "messages": [{"role": "user", "content": "hi"}],
+                },
+            )
+            assert explicit_after.status_code == 502
+    finally:
+        root.removeHandler(recorder.handler)
+        recorder.close()
+
+    assert pro_route.call_count >= 3
+    assert flash_route.call_count == 1
+
+    decisions = [r for r in recorder.records if r.get("event") == "routing_decision"]
+    assert len(decisions) == 1
+    rec = decisions[0]
+    assert rec["selected"] == "google/gemini-3.5-flash-lite"
+    assert rec["estimates"] == {
+        "enabled": True,
+        "half_life_seconds": 3600.0,
+        "min_samples": 2,
+        "reliability_floor": 0.5,
+    }
+    winner = rec["candidates"][0]
+    assert winner["model"] == "google/gemini-3.5-flash-lite"
+    assert winner["observed"]["latency_source"] == "prior"
+    assert winner["observed"]["samples"] == 0
+    assert winner["observed"]["multiplier"] == 1.0
+    assert rec["score"] == pytest.approx(
+        sum(rec["contributions"].values()) * winner["observed"]["multiplier"], abs=2e-3
+    )
+
+    pro_cand = next(c for c in rec["candidates"] if c["model"] == "google/gemini-3.5-pro")
+    assert pro_cand["observed"]["reliability"] == 0.0
+    assert pro_cand["observed"]["multiplier"] == 0.5
+    assert pro_cand["observed"]["samples"] == 2
+
+    serialised = json.dumps(rec)
+    assert "SECRET_EXPLICIT_PROMPT" not in serialised
+    assert "SECRET_FREE_PROMPT" not in serialised
+
+
+def test_decision_observed_reports_zero_samples_below_each_metric_floor() -> None:
+    """T102/spec §9: a metric below its floor contributes no samples to the record."""
+    from free_router.core.config import TelemetryConfig
+    from free_router.core.telemetry import ObservedEstimate
+
+    policy = RoutingConfig(
+        weights=RoutingWeights(quality=0.60, tool_support=0.30, latency=0.10),
+        latency_ceiling_ms=5000,
+    )
+    model = _make_model("test/model-a", quality=80, latency_ms=1000, tools=True)
+    cfg = Config(models=[model], routing=policy, telemetry=TelemetryConfig(min_samples=5))
+
+    # Reliability below floor, latency above floor: only latency is reported.
+    latency_only = ObservedEstimate(
+        latency_ms=6000.0,
+        success_rate=0.0,
+        latency_samples=5,
+        outcome_samples=4,
+        min_samples=5,
+    )
+    _, decision = resolve_request(
+        cfg, _make_req(), FREE_MODEL_ID, estimate_lookup=lambda p, m: latency_only
+    )
+    assert decision is not None
+    observed = decision.candidates[0].observed
+    assert observed.samples == 0
+    assert observed.latency_samples == 5
+    assert observed.latency_source == "observed"
+    assert observed.reliability == 1.0
+    assert observed.multiplier == 1.0
+
+    # Reliability above floor, latency below floor: only reliability is reported.
+    reliability_only = ObservedEstimate(
+        latency_ms=6000.0,
+        success_rate=0.0,
+        latency_samples=4,
+        outcome_samples=5,
+        min_samples=5,
+    )
+    _, decision = resolve_request(
+        cfg, _make_req(), FREE_MODEL_ID, estimate_lookup=lambda p, m: reliability_only
+    )
+    assert decision is not None
+    observed = decision.candidates[0].observed
+    assert observed.samples == 5
+    assert observed.latency_samples == 0
+    assert observed.latency_source == "prior"
+    assert observed.reliability == 0.0
+    assert observed.multiplier == 0.5
+
+
+def test_explicit_model_ignores_poor_estimates_and_emits_no_decision() -> None:
+    """T103/spec Scenario 9: explicit selection bypasses scoring with estimates present."""
+    from free_router.core.config import TelemetryConfig
+    from free_router.core.telemetry import ObservedEstimate
+
+    policy = RoutingConfig(
+        weights=RoutingWeights(quality=0.60, tool_support=0.30, latency=0.10),
+        latency_ceiling_ms=5000,
+    )
+    degraded = _make_model("test/model-degraded", quality=95, latency_ms=500, tools=True)
+    healthy = _make_model("test/model-healthy", quality=70, latency_ms=1000, tools=True)
+    cfg = Config(
+        models=[degraded, healthy],
+        routing=policy,
+        telemetry=TelemetryConfig(min_samples=5),
+    )
+    poor = ObservedEstimate(
+        success_rate=0.0,
+        outcome_samples=20,
+        latency_samples=20,
+        latency_ms=4500.0,
+        min_samples=5,
+    )
+
+    target, decision = resolve_request(
+        cfg, _make_req(), "test/model-degraded", estimate_lookup=lambda p, m: poor
+    )
+
+    assert target.model.id == "test/model-degraded"
+    assert target.selection == "explicit"
+    assert target.score is None
+    assert decision is None
