@@ -377,13 +377,13 @@ check` green.
   - **Small-sample limitation:** At this project's traffic volume (a few dozen requests per day), M5's estimates are useful for **gross reliability and latency differences** (such as repeated timeouts or `5xx` failures versus healthy completions), **not** fine-grained quality ranking.
   - **Explicit Non-Goals check (`spec.md`):** Reviewed against the implementation—no semantic quality inference, no LLM-as-judge, no contextual bandits/ML, no per-key reliability, no quota-ratio scoring, no reservation estimator changes, no live shadow traffic, and no prompt/completion content in SQLite or logs.
   - **Integration & close-out states (kept separate):**
-    1. *Work merged to `M5`:* Batches 0–3 (`#106`, `#109`, `#110`, `#111`) are merged to `M5`; Batch 4 (`M5-Batch4-Verification`) is pending review/merge to `M5`.
-    2. *`M5` merged to `main`:* **Not yet merged** (integration PR opens after Batch 4 lands on `M5`).
-    3. *Milestone closed:* **Not yet closed** (closes only after `compare/main...M5` reports `ahead_by: 0`).
+    1. *Work merged to `M5`:* Batches 0–4 (`#106`, `#109`, `#110`, `#111`, `#112`) are merged to `M5` (`48fcec0`).
+    2. *`M5` merged to `main`:* Integration PR `#113` merged (`71a205c`); `compare/main...M5` reports `ahead_by: 0`.
+    3. *Milestone closed:* Milestone `#6`, epic `#24` and batch issue `#108` are closed.
 
-- [ ] **T110: Close out and carry forward.**
+- [x] **T110: Close out and carry forward.**
 
-  Pending review/merge of `M5-Batch4-Verification -> M5`, followed by `M5 -> main` integration PR, `compare/main...M5` (`ahead_by: 0`) check, and closing `#108`, `#24`, and Milestone `#6`.
+  Completed 2026-12-11: `M5-Batch4-Verification -> M5` merged as `48fcec0`, `M5 -> main` integration merged as `71a205c`, `compare/main...M5` reported `ahead_by: 0`, and `#108`, `#24` and Milestone `#6` were closed. Carried items are recorded above.
 
 **Batch 4 stop condition:** every exit criterion is met with evidence or recorded as
 unmet, `make check` and `make test-hermetic` are green, and the milestone report is
