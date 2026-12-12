@@ -1,7 +1,7 @@
 # ADR-0014: Managed State Stays on SQLite Behind an Explicit Storage Boundary
 
 **Date:** 2026-12-11
-**Status:** Proposed
+**Status:** Accepted
 **Driver:** Robert Gibb (Wan Toc)
 **Related:** `specs/007-managed-router/spec.md` § Persistence decision, § Deployment;
 `specs/007-managed-router/plan.md` § Persistence Technology Evaluation;

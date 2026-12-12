@@ -1,7 +1,7 @@
 # ADR-0015: Provider Keys Are Stored as Versioned AEAD Ciphertext and Rotated by Key Version
 
 **Date:** 2026-12-11
-**Status:** Proposed
+**Status:** Accepted
 **Driver:** Robert Gibb (Wan Toc)
 **Amends:** ADR-0002 (provider-key material may now be persisted, but only as
 ciphertext; the master key still comes from the environment)
