@@ -117,39 +117,67 @@ class QuotaStateStore:
 
     # --- reading -----------------------------------------------------------
 
-    async def load_windows(self) -> list[dict[str, Any]]:
+    async def load_windows(
+        self, *, connection: AsyncConnection | None = None
+    ) -> list[dict[str, Any]]:
         """Every persisted window row."""
-        return await self._select(quota_windows_table)
+        return await self._select(quota_windows_table, connection=connection)
 
-    async def load_cooldowns(self) -> list[dict[str, Any]]:
+    async def load_cooldowns(
+        self, *, connection: AsyncConnection | None = None
+    ) -> list[dict[str, Any]]:
         """Every persisted cooldown row."""
-        return await self._select(cooldowns_table)
+        return await self._select(cooldowns_table, connection=connection)
 
-    async def load_model_status(self) -> list[dict[str, Any]]:
+    async def load_model_status(
+        self, *, connection: AsyncConnection | None = None
+    ) -> list[dict[str, Any]]:
         """Every persisted model-status row."""
-        return await self._select(model_status_table)
+        return await self._select(model_status_table, connection=connection)
 
-    async def load_key_state(self) -> list[dict[str, Any]]:
+    async def load_key_state(
+        self, *, connection: AsyncConnection | None = None
+    ) -> list[dict[str, Any]]:
         """Every persisted key-state row."""
-        return await self._select(key_state_table)
+        return await self._select(key_state_table, connection=connection)
 
     # --- writing -----------------------------------------------------------
 
-    async def save_windows(self, rows: Sequence[Mapping[str, Any]]) -> None:
+    async def save_windows(
+        self,
+        rows: Sequence[Mapping[str, Any]],
+        *,
+        connection: AsyncConnection | None = None,
+    ) -> None:
         """Upsert window rows."""
-        await self._upsert(quota_windows_table, rows, _WINDOW_KEY)
+        await self._upsert(quota_windows_table, rows, _WINDOW_KEY, connection=connection)
 
-    async def save_cooldown(self, row: Mapping[str, Any]) -> None:
+    async def save_cooldown(
+        self,
+        row: Mapping[str, Any],
+        *,
+        connection: AsyncConnection | None = None,
+    ) -> None:
         """Upsert one cooldown row."""
-        await self._upsert(cooldowns_table, [row], _COOLDOWN_KEY)
+        await self._upsert(cooldowns_table, [row], _COOLDOWN_KEY, connection=connection)
 
-    async def save_model_status(self, row: Mapping[str, Any]) -> None:
+    async def save_model_status(
+        self,
+        row: Mapping[str, Any],
+        *,
+        connection: AsyncConnection | None = None,
+    ) -> None:
         """Upsert one model-status row."""
-        await self._upsert(model_status_table, [row], _STATUS_KEY)
+        await self._upsert(model_status_table, [row], _STATUS_KEY, connection=connection)
 
-    async def save_key_state(self, rows: Sequence[Mapping[str, Any]]) -> None:
+    async def save_key_state(
+        self,
+        rows: Sequence[Mapping[str, Any]],
+        *,
+        connection: AsyncConnection | None = None,
+    ) -> None:
         """Upsert key-state rows."""
-        await self._upsert(key_state_table, rows, _KEY_STATE_KEY)
+        await self._upsert(key_state_table, rows, _KEY_STATE_KEY, connection=connection)
 
     # --- internals ---------------------------------------------------------
 

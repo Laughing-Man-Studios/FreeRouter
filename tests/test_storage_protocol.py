@@ -5,7 +5,7 @@ from __future__ import annotations
 import ast
 import subprocess
 import sys
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -147,6 +147,7 @@ async def test_provider_key_envelope_crud_and_metadata_isolation(
     assert meta.provider == "google"
     assert meta.alias == "primary"
     assert meta.revision == 1
+    assert meta == await backend.keys.get_metadata("google", "primary")
     assert await backend.configs.current_revision() == 1
     assert not hasattr(meta, "nonce")
     assert not hasattr(meta, "ciphertext")
@@ -395,3 +396,94 @@ async def test_metrics_repository_read_models(backend: SqliteStorageBackend) -> 
     assert summary.by_outcome == {"success": 1}
     assert summary.by_provider == {"google": 1}
     assert summary.avg_latency_ms == pytest.approx(150.0)
+
+
+async def test_audit_query_filters_ordering_and_pagination(
+    backend: SqliteStorageBackend,
+) -> None:
+    """Audit queries filter by metadata fields, order by event time, and paginate."""
+    base = datetime(2026, 12, 16, 12, 0, tzinfo=UTC)
+
+    async def add(
+        *,
+        occurred_at: datetime,
+        actor: str,
+        action: str,
+        outcome: AuditOutcome,
+        correlation_id: str,
+    ) -> None:
+        await backend.audit.append(
+            AuditEventInput(
+                occurred_at=occurred_at,
+                actor=actor,
+                action=action,
+                resource_type="provider_key",
+                resource_id="google/primary",
+                outcome=outcome,
+                correlation_id=correlation_id,
+            )
+        )
+
+    # Appended out of chronological order: newest id is oldest event.
+    await add(
+        occurred_at=base,
+        actor="operator",
+        action="key.create",
+        outcome=AuditOutcome.SUCCESS,
+        correlation_id="newest",
+    )
+    await add(
+        occurred_at=base - timedelta(hours=2),
+        actor="operator",
+        action="key.rotate",
+        outcome=AuditOutcome.REJECTED,
+        correlation_id="oldest",
+    )
+    await add(
+        occurred_at=base - timedelta(hours=1),
+        actor="admin",
+        action="key.create",
+        outcome=AuditOutcome.SUCCESS,
+        correlation_id="middle",
+    )
+
+    ordered = await backend.audit.list_events()
+    assert [e.correlation_id for e in ordered] == ["newest", "middle", "oldest"]
+
+    assert [
+        e.correlation_id for e in await backend.audit.list_events(AuditQuery(actor="admin"))
+    ] == ["middle"]
+    assert [
+        e.correlation_id for e in await backend.audit.list_events(AuditQuery(action="key.create"))
+    ] == ["newest", "middle"]
+    assert [
+        e.correlation_id
+        for e in await backend.audit.list_events(AuditQuery(outcome=AuditOutcome.REJECTED))
+    ] == ["oldest"]
+
+    # `since` given with a non-UTC offset must be normalized before comparison.
+    since_offset = (base - timedelta(hours=1, minutes=30)).astimezone(timezone(timedelta(hours=5)))
+    window = await backend.audit.list_events(AuditQuery(since=since_offset, until=base))
+    assert [e.correlation_id for e in window] == ["newest", "middle"]
+
+    page = await backend.audit.list_events(AuditQuery(limit=1, offset=1))
+    assert [e.correlation_id for e in page] == ["middle"]
+    assert await backend.audit.count_events(AuditQuery(actor="operator")) == 2
+
+
+async def test_summarize_observations_normalizes_non_utc_since(
+    backend: SqliteStorageBackend,
+) -> None:
+    """A `since` timestamp with a non-UTC offset filters at the same UTC instant."""
+    observed_at = datetime(2026, 12, 16, 10, 0, tzinfo=UTC)
+    obs = Observation(
+        provider="google",
+        model_id="gemini-2.5-flash",
+        outcome=Outcome.SUCCESS,
+        recorded_at=observed_at,
+    )
+    await backend.metrics.record_observation(obs)
+
+    same_instant_plus_five = observed_at.astimezone(timezone(timedelta(hours=5)))
+    summary = await backend.metrics.summarize_observations(since=same_instant_plus_five)
+    assert summary.total_requests == 1

@@ -196,6 +196,9 @@ never blocks request serving.
 - Audit metadata is limited to the typed columns; no arbitrary JSON field exists.
 - Boundary isolation: the abstract storage package does not load SQLAlchemy or
   aiosqlite, and storage/telemetry modules import cleanly in a fresh interpreter.
+- Health check reports a stale Alembic schema revision or inactive WAL as unhealthy;
+  audit queries cover every filter, event-time ordering, pagination and offset-aware
+  `since` boundaries.
 - Migration from the M5 schema and failed-migration preservation.
 - Existing quota, telemetry and routing tests unchanged.
 

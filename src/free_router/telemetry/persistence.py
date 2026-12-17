@@ -183,7 +183,10 @@ class TelemetryStore:
     ) -> ObservationSummary:
         filters = []
         if since is not None:
-            filters.append(telemetry_observations_table.c.created_at >= since.isoformat())
+            since_utc = (
+                since.astimezone(UTC) if since.tzinfo is not None else since.replace(tzinfo=UTC)
+            )
+            filters.append(telemetry_observations_table.c.created_at >= since_utc.isoformat())
 
         totals_stmt = sa.select(
             sa.func.count().label("total"),

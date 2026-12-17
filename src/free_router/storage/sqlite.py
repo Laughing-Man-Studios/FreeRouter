@@ -17,13 +17,10 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 from free_router.db.schema import (
     audit_events_table,
     config_revisions_table,
-    cooldowns_table,
-    key_state_table,
     managed_configs_table,
-    model_status_table,
     provider_key_envelopes_table,
-    quota_windows_table,
 )
+from free_router.migrations import head_revision
 from free_router.quota.persistence import QuotaStateStore
 from free_router.storage.errors import (
     DuplicateRecordError,
@@ -59,6 +56,15 @@ __all__ = [
     "SqliteStorageBackend",
     "SqliteUnitOfWork",
 ]
+
+
+_TRANSLATABLE_ERRORS: tuple[type[Exception], ...] = (
+    StorageError,
+    SQLAlchemyError,
+    sqlite3.Error,
+    TimeoutError,
+    OSError,
+)
 
 
 def _utc_now(now: datetime | None = None) -> datetime:
@@ -146,7 +152,7 @@ class SqliteManagedConfigRepository:
                 return await fn(self._connection)
             async with self._engine.connect() as conn:
                 return await fn(conn)
-        except Exception as exc:
+        except _TRANSLATABLE_ERRORS as exc:
             raise _translate_sqlite_error(exc, operation) from exc
 
     async def _run_write(self, fn: Callable[[AsyncConnection], Any], operation: str) -> Any:
@@ -155,7 +161,7 @@ class SqliteManagedConfigRepository:
                 return await fn(self._connection)
             async with self._engine.begin() as conn:
                 return await fn(conn)
-        except Exception as exc:
+        except _TRANSLATABLE_ERRORS as exc:
             raise _translate_sqlite_error(exc, operation) from exc
 
     async def current_revision(self) -> int:
@@ -307,7 +313,7 @@ class SqliteProviderKeyRepository:
                 return await fn(self._connection)
             async with self._engine.connect() as conn:
                 return await fn(conn)
-        except Exception as exc:
+        except _TRANSLATABLE_ERRORS as exc:
             raise _translate_sqlite_error(exc, operation) from exc
 
     async def _run_write(self, fn: Callable[[AsyncConnection], Any], operation: str) -> Any:
@@ -316,7 +322,7 @@ class SqliteProviderKeyRepository:
                 return await fn(self._connection)
             async with self._engine.begin() as conn:
                 return await fn(conn)
-        except Exception as exc:
+        except _TRANSLATABLE_ERRORS as exc:
             raise _translate_sqlite_error(exc, operation) from exc
 
     async def get_envelope(self, provider: str, alias: str) -> ProviderKeyEnvelopeRecord | None:
@@ -411,14 +417,14 @@ class SqliteProviderKeyRepository:
         expected_revision: int,
         now: datetime | None = None,
     ) -> ProviderKeyMetadata:
-        ts_dt = _utc_now(now)
-        ts = ts_dt.isoformat()
+        ts = _utc_now(now).isoformat()
 
         async def _op(conn: AsyncConnection) -> ProviderKeyMetadata:
             new_rev = await _advance_revision_on(conn, expected_revision=expected_revision, ts=ts)
             try:
-                await conn.execute(
-                    provider_key_envelopes_table.insert().values(
+                res = await conn.execute(
+                    provider_key_envelopes_table.insert()
+                    .values(
                         provider=provider,
                         alias=alias,
                         schema_version=schema_version,
@@ -430,20 +436,12 @@ class SqliteProviderKeyRepository:
                         created_at=ts,
                         updated_at=ts,
                     )
+                    .returning(*_KEY_METADATA_COLUMNS)
                 )
             except IntegrityError as exc:
                 raise DuplicateRecordError("provider_key", f"{provider}/{alias}") from exc
 
-            return ProviderKeyMetadata(
-                provider=provider,
-                alias=alias,
-                schema_version=schema_version,
-                key_version_id=key_version_id,
-                enabled=enabled,
-                revision=new_rev,
-                created_at=ts_dt,
-                updated_at=ts_dt,
-            )
+            return _to_key_metadata(res.mappings().one())
 
         result: ProviderKeyMetadata = await self._run_write(_op, "create_key_envelope")
         return result
@@ -603,7 +601,7 @@ class SqliteAuditRepository:
                 return await fn(self._connection)
             async with self._engine.connect() as conn:
                 return await fn(conn)
-        except Exception as exc:
+        except _TRANSLATABLE_ERRORS as exc:
             raise _translate_sqlite_error(exc, operation) from exc
 
     async def _run_write(self, fn: Callable[[AsyncConnection], Any], operation: str) -> Any:
@@ -612,7 +610,7 @@ class SqliteAuditRepository:
                 return await fn(self._connection)
             async with self._engine.begin() as conn:
                 return await fn(conn)
-        except Exception as exc:
+        except _TRANSLATABLE_ERRORS as exc:
             raise _translate_sqlite_error(exc, operation) from exc
 
     async def append(self, event: AuditEventInput) -> AuditEventRecord:
@@ -665,7 +663,7 @@ class SqliteAuditRepository:
             stmt = (
                 sa.select(audit_events_table)
                 .where(*_audit_filters(q))
-                .order_by(audit_events_table.c.id.desc())
+                .order_by(audit_events_table.c.occurred_at.desc(), audit_events_table.c.id.desc())
                 .limit(q.limit)
                 .offset(q.offset)
             )
@@ -751,48 +749,28 @@ class SqliteQuotaRepository:
         self._connection = connection
 
     async def load_windows(self) -> list[dict[str, Any]]:
-        return await self._store._select(quota_windows_table, connection=self._connection)
+        return await self._store.load_windows(connection=self._connection)
 
     async def load_cooldowns(self) -> list[dict[str, Any]]:
-        return await self._store._select(cooldowns_table, connection=self._connection)
+        return await self._store.load_cooldowns(connection=self._connection)
 
     async def load_model_status(self) -> list[dict[str, Any]]:
-        return await self._store._select(model_status_table, connection=self._connection)
+        return await self._store.load_model_status(connection=self._connection)
 
     async def load_key_state(self) -> list[dict[str, Any]]:
-        return await self._store._select(key_state_table, connection=self._connection)
+        return await self._store.load_key_state(connection=self._connection)
 
     async def save_windows(self, rows: Sequence[Mapping[str, Any]]) -> None:
-        await self._store._upsert(
-            quota_windows_table,
-            rows,
-            ("provider", "model_id", "resource", "window_seconds"),
-            connection=self._connection,
-        )
+        await self._store.save_windows(rows, connection=self._connection)
 
     async def save_cooldown(self, row: Mapping[str, Any]) -> None:
-        await self._store._upsert(
-            cooldowns_table,
-            [row],
-            ("provider", "model_id"),
-            connection=self._connection,
-        )
+        await self._store.save_cooldown(row, connection=self._connection)
 
     async def save_model_status(self, row: Mapping[str, Any]) -> None:
-        await self._store._upsert(
-            model_status_table,
-            [row],
-            ("provider", "model_id"),
-            connection=self._connection,
-        )
+        await self._store.save_model_status(row, connection=self._connection)
 
     async def save_key_state(self, rows: Sequence[Mapping[str, Any]]) -> None:
-        await self._store._upsert(
-            key_state_table,
-            rows,
-            ("provider", "alias"),
-            connection=self._connection,
-        )
+        await self._store.save_key_state(rows, connection=self._connection)
 
 
 class SqliteMetricsRepository:
@@ -810,7 +788,7 @@ class SqliteMetricsRepository:
     async def _call(self, operation: str, fn: Callable[[], Awaitable[Any]]) -> Any:
         try:
             return await fn()
-        except Exception as exc:
+        except _TRANSLATABLE_ERRORS as exc:
             raise _translate_sqlite_error(exc, operation) from exc
 
     async def write_observation(
@@ -850,7 +828,7 @@ class SqliteMetricsRepository:
     async def list_model_aggregates(self) -> list[ModelMetricsAggregate]:
         try:
             return await self._store.list_model_aggregates(connection=self._connection)
-        except Exception as exc:
+        except _TRANSLATABLE_ERRORS as exc:
             raise _translate_sqlite_error(exc, "list_model_aggregates") from exc
 
     async def summarize_observations(self, *, since: datetime | None = None) -> ObservationSummary:
@@ -858,7 +836,7 @@ class SqliteMetricsRepository:
             return await self._store.summarize_observations(
                 since=since, connection=self._connection
             )
-        except Exception as exc:
+        except _TRANSLATABLE_ERRORS as exc:
             raise _translate_sqlite_error(exc, "summarize_observations") from exc
 
 
@@ -917,12 +895,13 @@ class SqliteStorageBackend:
                 )
         except StorageError:
             raise
-        except (SQLAlchemyError, sqlite3.Error) as exc:
+        except (SQLAlchemyError, sqlite3.Error, TimeoutError, OSError) as exc:
             raise _translate_sqlite_error(exc, "transaction") from exc
 
     async def health_check(self) -> StorageHealth:
-        """Verify SQLite connectivity, WAL mode, and Alembic schema revision."""
+        """Verify SQLite connectivity, WAL mode, and Alembic schema currency."""
         started = time.perf_counter()
+        expected_revision = head_revision()
         try:
             async with self._engine.connect() as conn:
                 await conn.exec_driver_sql("SELECT 1;")
@@ -941,22 +920,43 @@ class SqliteStorageBackend:
             )
 
         latency_ms = round((time.perf_counter() - started) * 1000, 3)
+        schema_revision_str = str(schema_revision) if schema_revision is not None else None
         wal_ok = wal_mode == "wal"
+        schema_ok = schema_revision_str == expected_revision
+        diagnostics: dict[str, str | int | bool | None] = {
+            "wal_mode": wal_mode,
+            "journal_mode_ok": wal_ok,
+            "expected_schema_revision": expected_revision,
+            "schema_revision_ok": schema_ok,
+        }
         if not wal_ok:
             return StorageHealth(
                 backend=self.backend_name,
                 healthy=False,
-                schema_revision=str(schema_revision) if schema_revision is not None else None,
+                schema_revision=schema_revision_str,
                 latency_ms=latency_ms,
-                diagnostics={"wal_mode": wal_mode, "journal_mode_ok": False},
+                diagnostics=diagnostics,
                 error_code="wal_mode_inactive",
                 detail=f"SQLite journal_mode is '{wal_mode}', expected 'wal'.",
+            )
+        if not schema_ok:
+            return StorageHealth(
+                backend=self.backend_name,
+                healthy=False,
+                schema_revision=schema_revision_str,
+                latency_ms=latency_ms,
+                diagnostics=diagnostics,
+                error_code="schema_revision_mismatch",
+                detail=(
+                    "SQLite schema revision is "
+                    f"'{schema_revision_str}', expected '{expected_revision}'."
+                ),
             )
 
         return StorageHealth(
             backend=self.backend_name,
             healthy=True,
-            schema_revision=str(schema_revision) if schema_revision is not None else None,
+            schema_revision=schema_revision_str,
             latency_ms=latency_ms,
-            diagnostics={"wal_mode": wal_mode, "journal_mode_ok": True},
+            diagnostics=diagnostics,
         )

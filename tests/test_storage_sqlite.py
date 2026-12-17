@@ -127,6 +127,49 @@ async def test_transaction_commits_config_and_metrics_together(
     assert summary.total_requests == 1
 
 
+async def test_transaction_rolls_back_quota_writes_with_config(
+    backend: SqliteStorageBackend,
+) -> None:
+    """Quota writes share the unit-of-work connection and roll back with it."""
+    window_row = {
+        "provider": "google",
+        "model_id": "gemini-2.5-flash",
+        "resource": "requests_per_minute",
+        "window_seconds": 60.0,
+        "reset_kind": "rolling",
+        "reset_at": None,
+        "entries": [],
+        "flushed_at": "2026-12-16T00:00:00+00:00",
+    }
+
+    with pytest.raises(RuntimeError):
+        async with backend.transaction() as tx:
+            await tx.configs.upsert(
+                resource_type=ManagedResourceType.QUOTA_POLICY,
+                resource_key="global",
+                value={"estimation_safety_margin": 1.2},
+                expected_revision=0,
+            )
+            await tx.quotas.save_windows([window_row])
+            raise RuntimeError("rollback after quota write")
+
+    assert await backend.configs.current_revision() == 0
+    assert await backend.quotas.load_windows() == []
+
+
+async def test_unexpected_adapter_errors_are_not_translated(
+    backend: SqliteStorageBackend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Programming errors propagate instead of becoming storage_unavailable."""
+
+    async def boom(*args: object, **kwargs: object) -> None:
+        raise KeyError("adapter bug")
+
+    monkeypatch.setattr("free_router.telemetry.persistence.TelemetryStore.upsert_aggregate", boom)
+    with pytest.raises(KeyError, match="adapter bug"):
+        await backend.metrics.upsert_aggregate(_AGGREGATE_ROW)
+
+
 async def test_transaction_rolls_back_all_writes_on_audit_failure(
     backend: SqliteStorageBackend,
 ) -> None:
@@ -191,6 +234,24 @@ async def test_health_check_reports_healthy_wal_and_revision(
     assert health.diagnostics.get("wal_mode") == "wal"
     assert health.diagnostics.get("journal_mode_ok") is True
     assert health.error_code is None
+
+
+async def test_health_check_reports_unhealthy_when_schema_is_stale(tmp_path: Path) -> None:
+    """A database behind the package migration head is reported unhealthy."""
+    engine = await init_db_engine(tmp_path / "stale.db")
+    try:
+        async with engine.begin() as conn:
+            await conn.exec_driver_sql("UPDATE alembic_version SET version_num = '0004_telemetry'")
+        backend = SqliteStorageBackend(engine)
+        health = await backend.health_check()
+    finally:
+        await engine.dispose()
+
+    assert health.healthy is False
+    assert health.error_code == "schema_revision_mismatch"
+    assert health.schema_revision == "0004_telemetry"
+    assert health.diagnostics.get("expected_schema_revision") == head_revision()
+    assert health.diagnostics.get("schema_revision_ok") is False
 
 
 async def test_health_check_reports_unhealthy_when_wal_inactive(tmp_path: Path) -> None:

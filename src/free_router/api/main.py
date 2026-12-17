@@ -28,7 +28,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from free_router.api.health import health_router
 from free_router.api.models_route import router as models_router
 from free_router.api.routes import router
-from free_router.core.config import Config, ConfigError, load_config
+from free_router.core.config import Config, ConfigError, TelemetryConfig, load_config
 from free_router.core.debug_logging import configure_debug_payload_logging
 from free_router.core.dispatch import Dispatcher
 from free_router.core.exceptions import (
@@ -155,12 +155,21 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.db_engine = await _startup_step("database_init_failed", _init_database)
 
     telemetry_cfg = app.state.config.telemetry
+    telemetry_defaults = TelemetryConfig()
+    telemetry_retention_days = (
+        telemetry_cfg.retention_days
+        if telemetry_cfg is not None
+        else telemetry_defaults.retention_days
+    )
+    telemetry_max_observations = (
+        telemetry_cfg.max_observations
+        if telemetry_cfg is not None
+        else telemetry_defaults.max_observations
+    )
     storage = SqliteStorageBackend(
         app.state.db_engine,
-        telemetry_retention_days=telemetry_cfg.retention_days if telemetry_cfg is not None else 30,
-        telemetry_max_observations=(
-            telemetry_cfg.max_observations if telemetry_cfg is not None else 10_000
-        ),
+        telemetry_retention_days=telemetry_retention_days,
+        telemetry_max_observations=telemetry_max_observations,
     )
     app.state.storage = storage
     quota_store = storage.quotas
