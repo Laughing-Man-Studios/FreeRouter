@@ -102,20 +102,28 @@ adapter is the only registered implementation, and no provider key is stored yet
 **Maps to GitHub Issue:** `#28 Encrypted Persistent Secrets & Key Storage Engine`
 
 - **T117:** Add runtime key-ring configuration and AES-256-GCM encryption through the
-  maintained `cryptography` package. Implement the versioned envelope, nonce
+  maintained `cryptography` package. Read `ROUTER_KEY_RING_ACTIVE` plus
+  `ROUTER_KEY_RING_<VERSION>` (base64 32-byte keys) or the mutually exclusive
+  `ROUTER_KEY_RING_FILE` JSON form. Implement the versioned envelope, nonce
   generation, AAD binding (schema version, provider, alias, key-version id), and
-  fail-closed parsing. Reject malformed or missing required key versions at startup.
-- **T118:** Add encrypted key create, read-metadata, disable and delete operations.
-  Reads return provider, alias and metadata only; plaintext is accepted once at the Admin
-  boundary, never logged or audited, and never stored. Resolve managed keys for
-  dispatch on demand through the key manager, with no cross-request plaintext cache
-  and no fallback to an environment key for a managed `(provider, alias)`; deleting a
-  record restores any environment key for that pair. Every key lifecycle mutation
-  checks and advances the deployment configuration revision.
+  fail-closed parsing. Reject malformed or missing required key versions at startup;
+  require the ring only once a managed envelope exists.
+- **T118:** Add encrypted key create, read-metadata, disable and delete operations as
+  internal secret-store service operations. Batch 2 exposes no `/admin/v1/` route and
+  writes no audit event; Batch 4 wraps these operations and their audit event in one
+  unit of work. Reads return provider, alias and metadata only; plaintext is accepted
+  once at the Admin boundary, never logged or audited, and never stored. Resolve
+  managed keys for dispatch on demand through the key manager, with no cross-request
+  plaintext cache and no fallback to an environment key for a managed
+  `(provider, alias)`; deleting a record restores any environment key for that pair.
+  Every key lifecycle mutation checks and advances the deployment configuration
+  revision.
 - **T119:** Add key-version rotation: new writes use the active version, old records
   remain readable during overlap, re-encryption rewrites and verifies records, and a
-  version is retired only when unreferenced. Removing a referenced version or starting
-  without it fails closed without overwriting ciphertext.
+  version is retired only when unreferenced. A rotation run is one transaction and
+  advances the deployment revision once; a stale expected revision aborts it before
+  any ciphertext changes. Removing a referenced version or starting without it fails
+  closed without overwriting ciphertext.
 - **T120:** Test ciphertext integrity, tampering of nonce/ciphertext/AAD, wrong
   key/version/provider/alias, missing-key behavior, rotation overlap and retirement, dispatch
   decryption, and plaintext exclusion from storage, responses, logs and audit.

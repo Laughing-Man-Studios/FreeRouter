@@ -62,7 +62,13 @@ ciphertext, or a masked fragment.**
    mounted secret, never from the database, image or repository. The ring has one
    active version for new writes and any retained older versions for decryption. The
    Admin API bearer credential is a separate secret and cannot decrypt provider
-   keys.
+   keys. Version ids are lowercase letters, digits and underscores. The environment
+   form is `ROUTER_KEY_RING_ACTIVE` plus `ROUTER_KEY_RING_<VERSION>` holding standard
+   base64 for exactly 32 bytes; the mounted form is a
+   `ROUTER_KEY_RING_FILE` JSON secret with `active` and `keys` entries. The two forms
+   are mutually exclusive. Malformed configuration, a missing active version or a
+   persisted envelope referencing an unconfigured version fails startup closed
+   without changing ciphertext. The ring is required once a managed envelope exists.
 4. **Read behaviour.** Admin reads return the provider, alias and metadata only. There is no
    plaintext, no ciphertext, and no masked suffix such as `sk-...abcd`. The alias is
    sufficient for an operator to identify a credential; any fragment of the secret
@@ -87,15 +93,19 @@ ciphertext, or a masked fragment.**
    key for that pair becomes usable again; disabling the record is the way to keep
    it suppressed.
 8. **Rotation.** New writes use the active key version. Reads use the record's
-   version. Re-encryption rewrites records from an older version to the active one,
-   verifies that each rewritten record decrypts, and only then may the old version be
-   retired. Removing a version that is still referenced, or starting without a
-   referenced version, fails closed and leaves the ciphertext intact.
+   version. A rotation run is one transaction and advances the deployment revision
+   once; it checks the expected revision before rewriting anything, and a stale
+   revision aborts the run. Re-encryption rewrites records from an older version to
+   the active one, verifies that each rewritten record decrypts, and only then may the
+   old version be retired. Removing a version that is still referenced, or starting
+   without a referenced version, fails closed and leaves the ciphertext intact.
 9. **Audit.** Key creation, rotation, disable, delete, failed authentication and
    decryption failures produce content-free audit or security records naming the
    provider, alias, key version, action and outcome. Audit metadata is a closed set
    of typed fields, not free-form JSON. They never contain key material, a fragment
-   of it, or the master key.
+   of it, or the master key. Batch 2 implements the secret store as an internal
+   service with no administrative route; the administrative mutation layer added in
+   Batch 4 is what commits each externally reachable mutation with its audit event.
 10. **Security boundary.** This protects at-rest copies: the database, volume
     snapshots, backups and image layers. It does not protect against a compromised
     process or host that can read the master key. No HSM or external KMS is

@@ -83,6 +83,18 @@ repository. The ring has one active version for new writes and may retain older
 versions for decryption. The master key ring is independent of the Admin API bearer
 credential.
 
+Key-version ids are lowercase letters, digits and underscores, and the environment
+variable suffix is the id upper-cased. The active version is named by
+`ROUTER_KEY_RING_ACTIVE`; each version is a `ROUTER_KEY_RING_<VERSION>` variable
+holding standard base64 for exactly 32 bytes. As an alternative, `ROUTER_KEY_RING_FILE`
+names a mounted JSON secret of the form
+`{"active": "v1", "keys": {"v1": "<base64 32-byte key>"}}`. The file source and the
+individual environment variables are mutually exclusive. Malformed or unknown
+configuration, a missing active key, a key that does not decode to 32 bytes, or a
+persisted envelope referring to an unconfigured version fails startup closed without
+altering stored ciphertext. The ring may be absent only while no managed envelope
+exists; an envelope cannot be created without a configured active version.
+
 Ciphertext records include a non-secret key-version id and a versioned envelope. The
 key manager resolves a selected `(provider, alias)` to plaintext on demand for a
 dispatch; plaintext exists only at the API boundary and in process memory for that
@@ -100,11 +112,13 @@ record instead.
 
 During rotation, the operator configures the new encryption key while retaining the
 prior key. New or rotated keys use the active version; existing records remain
-readable until re-encrypted. After re-encryption is verified, the old version can be
-retired; removing a version that is still referenced, or starting without a
-referenced version, fails closed and leaves the ciphertext intact. If a required
-decryption key is absent or authentication fails, startup or key use fails closed
-and does not overwrite stored ciphertext.
+readable until re-encrypted. A rotation run is one database transaction and advances
+the deployment revision once. It receives the expected deployment revision, and a
+stale revision aborts the run before any ciphertext is rewritten. After re-encryption
+is verified, the old version can be retired; removing a version that is still
+referenced, or starting without a referenced version, fails closed and leaves the
+ciphertext intact. If a required decryption key is absent or authentication fails,
+startup or key use fails closed and does not overwrite stored ciphertext.
 
 The security boundary is at-rest protection: database files, volume snapshots,
 backups, and image layers. It does not protect against a compromised process or host
