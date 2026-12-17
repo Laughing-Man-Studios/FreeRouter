@@ -347,3 +347,47 @@ async def test_init_db_engine_applies_migrations(tmp_path: Path) -> None:
 
     assert {"models", "request_logs"} <= tables
     assert current_revision(db_path) == head_revision()
+
+
+def test_0005_managed_state_creates_tables_and_seeds_revision(tmp_path: Path) -> None:
+    """Revision 0005_managed_state creates M6 tables and seeds config_revisions=0."""
+    from alembic import command
+
+    db_path = tmp_path / "m6.db"
+    command.upgrade(alembic_config(db_path), "0005_managed_state")
+
+    tables = _table_names(db_path)
+    assert {
+        "config_revisions",
+        "managed_configs",
+        "provider_key_envelopes",
+        "audit_events",
+    } <= tables
+
+    conn = sqlite3.connect(db_path)
+    try:
+        row = conn.execute("SELECT id, revision FROM config_revisions").fetchone()
+        audit_columns = {r[1] for r in conn.execute("PRAGMA table_info(audit_events)").fetchall()}
+    finally:
+        conn.close()
+    assert row == (1, 0)
+    assert {"revision", "changed_fields", "key_version_id", "reason_code"} <= audit_columns
+    assert "details" not in audit_columns
+
+
+def test_upgrade_0004_to_0005_and_downgrade(tmp_path: Path) -> None:
+    """Upgrading 0004 -> 0005 and downgrading preserves prior tables."""
+    from alembic import command
+
+    db_path = tmp_path / "upgrade.db"
+    cfg = alembic_config(db_path)
+    command.upgrade(cfg, "0004_telemetry")
+    assert current_revision(db_path) == "0004_telemetry"
+
+    command.upgrade(cfg, "0005_managed_state")
+    assert current_revision(db_path) == "0005_managed_state"
+    assert {"managed_configs", "provider_key_envelopes", "audit_events"} <= _table_names(db_path)
+
+    command.downgrade(cfg, "0004_telemetry")
+    assert current_revision(db_path) == "0004_telemetry"
+    assert "managed_configs" not in _table_names(db_path)

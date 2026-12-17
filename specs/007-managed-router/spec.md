@@ -36,13 +36,17 @@ The authenticated administrative surface provides CRUD for:
 - service status, health, and aggregate request statistics.
 
 Provider key values are write-only. Create and rotation requests accept a secret;
-reads return a stable alias and metadata only. Responses, errors, audit records, and
-logs never contain key material, ciphertext, or a fragment of either.
+reads return the provider, stable alias and metadata only. A provider key is
+identified by the pair `(provider, alias)`: the alias is unique within its provider,
+and the same alias under two providers is two distinct credentials. Responses,
+errors, audit records, and logs never contain key material, ciphertext, or a
+fragment of either.
 
-An administrative mutation is visible to the next request without a process restart.
-It is validated and persisted atomically, then published as an immutable
-configuration snapshot. Requests already in flight continue with the snapshot they
-started with.
+An administrative mutation, whether it changes configuration or the provider-key
+lifecycle, is visible to the next request without a process restart. It is validated
+and persisted atomically against the deployment revision, then published as an
+immutable configuration snapshot. Requests already in flight continue with the
+snapshot they started with.
 
 Capability mutations are subject to the existing capability validation: published
 and measured capabilities require a source, assumed capabilities must not carry one,
@@ -71,7 +75,7 @@ status and health views are separate and expose operational detail.
 Provider keys are encrypted by the application with AES-256-GCM before persistence.
 The implementation uses the maintained `cryptography` package and a fresh 96-bit
 random nonce per encryption; the authenticated data binds the envelope schema
-version, alias, provider, and key-version id. No custom cryptography is permitted.
+version, provider, alias, and key-version id. No custom cryptography is permitted.
 
 The encryption key ring is supplied at runtime from environment variables or a
 mounted secret, never stored beside the ciphertext in the database, image, or source
@@ -80,16 +84,19 @@ versions for decryption. The master key ring is independent of the Admin API bea
 credential.
 
 Ciphertext records include a non-secret key-version id and a versioned envelope. The
-key manager resolves a selected alias to plaintext on demand for a dispatch;
-plaintext exists only at the API boundary and in process memory for that call, is
-never cached across requests, and is never written to logs, audit records, errors,
-or traces.
+key manager resolves a selected `(provider, alias)` to plaintext on demand for a
+dispatch; plaintext exists only at the API boundary and in process memory for that
+call, is never cached across requests, and is never written to logs, audit records,
+errors, or traces.
 
-A managed record is authoritative for its alias. Environment-supplied keys remain a
-bootstrap and legacy source for aliases with no managed record. Environment keys are
-never silently imported into the database; an import is an explicit operator action.
-A managed record that is disabled or cannot be decrypted does not fall back to an
-environment key of the same alias.
+A managed record is authoritative for its `(provider, alias)`. Environment-supplied
+keys remain a bootstrap and legacy source for pairs with no managed record.
+Environment keys are never silently imported into the database; an import is an
+explicit operator action. A managed record that is disabled or cannot be decrypted
+does not fall back to an environment key of the same pair. Deleting a managed record
+removes the override; if an environment key exists for that pair it becomes usable
+again. To prevent environment fallback without deleting the ciphertext, disable the
+record instead.
 
 During rotation, the operator configures the new encryption key while retaining the
 prior key. New or rotated keys use the active version; existing records remain
@@ -134,10 +141,14 @@ outcome, and request correlation ID. The mutation and its audit record are commi
 in one transaction; if the audit write fails, the mutation fails and is not applied.
 No administrative write can be persisted without its audit record.
 
-Audit records exclude provider-key values, encryption material, request prompts,
-tool declarations and results, and completion contents. Failed authentication is
-recorded as a security event without recording the supplied credential. Key
-decryption failures are recorded by alias, provider, and key version only.
+Audit metadata is restricted to a closed set of typed fields — the deployment
+configuration revision, changed configuration field names, a key-version id, and a
+safe reason code — rather than free-form JSON. There is no arbitrary metadata field
+through which a secret or request body could be recorded. Audit records exclude
+provider-key values, encryption material, request prompts, tool declarations and
+results, and completion contents. Failed authentication is recorded as a security
+event without recording the supplied credential. Key decryption failures are
+recorded by provider, alias, and key version only.
 
 Audit records are immutable for their retention window: the repository exposes
 append and list operations only, there is no update or delete API, and retention
@@ -158,16 +169,23 @@ loads managed records from SQLite. A managed record overrides the environment or
 `config.yaml` value for the same resource. Resources with no managed record continue
 to use their environment or `config.yaml` value.
 
-An administrative mutation is validated against the same rules as startup
-configuration, persisted in one transaction with a monotonic configuration revision,
-and then published as an immutable snapshot. The next request uses the new snapshot;
-requests already in flight keep the snapshot they started with. A stale revision
-returns `409` and no change is applied. A failed validation, persistence, or publish
-leaves both the persisted state and the active snapshot unchanged.
+Every administrative mutation — configuration and provider-key lifecycle alike — is
+validated against the same rules as startup configuration, persisted in one
+transaction with a monotonic deployment configuration revision, and then published
+as an immutable snapshot. Provider-key creation, rotation, enable/disable and
+deletion check and advance the same deployment revision. The next request uses the
+new snapshot; requests already in flight keep the snapshot they started with. A stale
+revision returns `409` and no change is applied. A failed validation, persistence, or
+publish leaves both the persisted state and the active snapshot unchanged.
+
+Managed state overrides defaults per resource, and for provider keys the identity is
+`(provider, alias)`. Provider-key metadata (provider, alias, enabled state and
+key-version id) is part of the published snapshot; ciphertext is read and decrypted
+on demand when the selected key is dispatched, never cached in the snapshot.
 
 Environment keys are not imported into managed storage at startup. An explicit
-import operation may be provided later; until then, an alias is either managed or
-environment-supplied.
+import operation may be provided later; until then, a `(provider, alias)` is either
+managed or environment-supplied.
 
 ### Routing invariants
 
@@ -199,20 +217,23 @@ the encryption key makes encrypted provider keys unrecoverable.
    `/health` remains the only unauthenticated operational endpoint.
 2. Provider-key plaintext exists only at the API boundary and in memory as needed for
    provider dispatch; persistent storage contains authenticated ciphertext.
-3. Provider-key reads return an alias and metadata, never plaintext, ciphertext, or a
-   masked fragment.
+3. Provider-key reads return the provider, alias and metadata, never plaintext,
+   ciphertext, or a masked fragment.
 4. Rotation supports an overlap period with multiple decryption key versions.
-5. Audit records are append-only for their retention window and contain no secret or
-   request content.
+5. Audit records are append-only for their retention window, carry only the closed
+   set of typed metadata fields, and contain no secret or request content.
 6. A successful administrative mutation is visible to the next request without a
    restart, and a failed mutation leaves both persisted state and the active snapshot
    unchanged.
-7. Configuration mutations are validated and persisted atomically and do not bypass
-   the normal router configuration interfaces.
+7. Administrative mutations, including provider-key lifecycle changes and
+   configuration changes, are validated and persisted atomically against the one
+   deployment revision and do not bypass the normal router configuration interfaces.
 8. An unavailable or invalid encryption key prevents secret use; the service never
    silently replaces or overwrites unreadable records.
-9. A managed key record is authoritative for its alias; there is no silent import
-   from the environment and no silent fallback to an environment key.
+9. A managed key record is authoritative for its `(provider, alias)`; while it
+   exists there is no silent import from the environment and no silent fallback to an
+   environment key. Deleting the record removes the override and restores an existing
+   environment key for that pair.
 10. Routing outcomes obey the existing routing contract regardless of whether
     configuration originated in the Admin API, environment defaults, or
     `config.yaml`.
@@ -251,17 +272,27 @@ the encryption key makes encrypted provider keys unrecoverable.
     snapshot it started with.
 11. **Configuration precedence.** A managed record overrides the environment default
     for its resource; an environment key with no managed record remains usable; a
-    disabled managed key is unusable and does not fall back to the environment.
+    disabled managed key is unusable and does not fall back to the environment; the
+    same alias under two providers is two independent records; deleting a managed key
+    restores any environment key for that `(provider, alias)`.
 12. **Audit retention.** No API can update or delete an audit record; retention
-    pruning removes only records older than the configured window.
+    pruning removes only records older than the configured window. Audit rows have
+    only the typed metadata fields and never arbitrary JSON.
+13. **Stale key mutation.** Updating, disabling or deleting a managed key with an
+    older deployment revision returns `409` and changes neither the key nor the
+    revision.
 
 ## Edge Cases
 
 - Empty, malformed, or unsupported encryption-key configuration prevents startup.
-- An unknown provider-key alias returns a normalized not-found response without
-  revealing whether another secret exists.
-- Concurrent administrative writes use a configuration revision and return `409` for
-  a stale write instead of losing an update.
+- An unknown provider-key `(provider, alias)` returns a normalized not-found response
+  without revealing whether another secret exists.
+- Concurrent administrative writes, including provider-key lifecycle mutations, use
+  the deployment configuration revision and return `409` for a stale write instead of
+  losing an update.
+- A managed key deleted while an environment key for the same `(provider, alias)`
+  exists restores that environment key; disabling the record keeps the environment
+  key suppressed.
 - Database migration failure prevents readiness and preserves the prior database.
 - Admin authentication failure must not block the separately configured
   OpenAI-compatible request plane from returning its own normal response.
@@ -317,8 +348,12 @@ master key. No HSM or external key-management service is introduced in M6.
 - **Encryption boundary:** application-layer AES-256-GCM before persistence, with a
   runtime key ring; the database volume can be backed up independently, and
   ciphertext is useless without the master key (ADR-0015).
-- **Key reads:** alias and metadata only; no plaintext, ciphertext, or masked
-  suffix. #28 has been aligned with this contract.
+- **Key identity:** a managed provider key is identified by `(provider, alias)` and
+  the alias is unique within its provider. The same alias under two providers is two
+  independent credentials, consistent with the environment slot naming and key-state
+  tables. Admin key routes are provider-scoped.
+- **Key reads:** provider, alias and metadata only; no plaintext, ciphertext, or
+  masked suffix. #28 has been aligned with this contract.
 - **Rotation:** overlap old and new key versions; use a key-version id per envelope,
   re-encrypt, verify, then retire. Missing versions fail closed.
 - **Key resolution:** decrypt on demand for a dispatch; plaintext is not cached
@@ -334,11 +369,19 @@ master key. No HSM or external key-management service is introduced in M6.
   Evaluation does not justify an external service; Redis remains deferred. This
   satisfies the roadmap's "selected based on demonstrated requirements" wording
   without adding an unrelated service.
-- **Runtime application:** managed configuration is validated, persisted with a
-  revision, and published as an atomic snapshot; the next request uses it and
-  in-flight requests keep their snapshot.
+- **Runtime application:** every administrative mutation, including provider-key
+  creation, rotation, enable/disable and deletion, is validated, persisted with the
+  one monotonic deployment revision, and published as an atomic snapshot; a stale
+  revision returns `409`. Key metadata is in the snapshot; ciphertext is decrypted on
+  demand for dispatch. The next request uses the new snapshot and in-flight requests
+  keep theirs.
 - **Precedence:** managed records override environment and `config.yaml` values;
-  environment keys remain for unmanaged aliases; no silent import.
+  environment keys remain for unmanaged `(provider, alias)` pairs; no silent import;
+  deleting a managed record removes the override and restores any environment key for
+  that pair.
+- **Audit metadata:** typed, closed fields (`revision`, `changed_fields`,
+  `key_version_id`, `reason_code`); no free-form JSON, so audit rows cannot carry
+  secrets or request content.
 - **Statistics:** aggregate metadata from the existing telemetry and quota stores,
   read through the storage boundary; no request content.
 - **Routing:** management interfaces do not change the established routing pipeline

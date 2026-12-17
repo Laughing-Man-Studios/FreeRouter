@@ -28,7 +28,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from free_router.api.health import health_router
 from free_router.api.models_route import router as models_router
 from free_router.api.routes import router
-from free_router.core.config import Config, ConfigError, load_config
+from free_router.core.config import Config, ConfigError, TelemetryConfig, load_config
 from free_router.core.debug_logging import configure_debug_payload_logging
 from free_router.core.dispatch import Dispatcher
 from free_router.core.exceptions import (
@@ -58,11 +58,11 @@ from free_router.quota.cooldown import CooldownManager
 from free_router.quota.dimensions import QuotaDimension
 from free_router.quota.persistence import (
     PersistenceCoordinator,
-    QuotaStateStore,
     RestoreReport,
 )
 from free_router.quota.tracker import QuotaTracker
-from free_router.telemetry import TelemetryStore
+from free_router.storage import QuotaRepository
+from free_router.storage.sqlite import SqliteStorageBackend
 
 logger = logging.getLogger(__name__)
 
@@ -154,9 +154,25 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.config = await _startup_step("config_invalid", _load_config)
     app.state.db_engine = await _startup_step("database_init_failed", _init_database)
 
-    # The store is built over the lifespan-owned engine, so every component that
-    # writes through to durable state shares one connection pool and one file.
-    quota_store = QuotaStateStore(app.state.db_engine)
+    telemetry_cfg = app.state.config.telemetry
+    telemetry_defaults = TelemetryConfig()
+    telemetry_retention_days = (
+        telemetry_cfg.retention_days
+        if telemetry_cfg is not None
+        else telemetry_defaults.retention_days
+    )
+    telemetry_max_observations = (
+        telemetry_cfg.max_observations
+        if telemetry_cfg is not None
+        else telemetry_defaults.max_observations
+    )
+    storage = SqliteStorageBackend(
+        app.state.db_engine,
+        telemetry_retention_days=telemetry_retention_days,
+        telemetry_max_observations=telemetry_max_observations,
+    )
+    app.state.storage = storage
+    quota_store = storage.quotas
 
     # Built after the HTTP client so the dispatcher can hold it, and after config
     # so a missing credential has already aborted startup. Every collaborator is
@@ -170,14 +186,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # rather than a private attribute mutated after construction. When the block
     # is absent, the recorder is None and dispatch preserves exact M4 behaviour.
     app.state.telemetry_recorder = None
-    telemetry_cfg = app.state.config.telemetry
     if telemetry_cfg is not None:
-        tele_store = TelemetryStore(
-            app.state.db_engine,
-            retention_days=telemetry_cfg.retention_days,
-            max_observations=telemetry_cfg.max_observations,
-        )
-        recorder = TelemetryRecorder(store=tele_store, config=telemetry_cfg)
+        recorder = TelemetryRecorder(store=storage.metrics, config=telemetry_cfg)
         # Restore before serving and before the writer starts: a request must
         # rank against the estimate the previous process left behind.
         await recorder.restore()
@@ -254,7 +264,7 @@ async def _load_config() -> Config:
 def _build_dispatcher(
     config: Config,
     http_client: httpx.AsyncClient,
-    store: QuotaStateStore,
+    store: QuotaRepository,
     *,
     telemetry: TelemetryRecorder | None = None,
 ) -> Dispatcher:
@@ -298,7 +308,7 @@ def _build_dispatcher(
     )
 
 
-async def _restore_quota_state(store: QuotaStateStore, dispatcher: Dispatcher) -> RestoreReport:
+async def _restore_quota_state(store: QuotaRepository, dispatcher: Dispatcher) -> RestoreReport:
     """Restore every component's durable state before the listener serves.
 
     Each table is loaded and handed to the component that owns it; the store
