@@ -33,10 +33,10 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
-from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from free_router.core.timestamps import from_iso, to_iso
 from free_router.db.schema import (
@@ -45,6 +45,9 @@ from free_router.db.schema import (
     model_status_table,
     quota_windows_table,
 )
+
+if TYPE_CHECKING:
+    from free_router.storage.protocol import QuotaRepository
 
 __all__ = [
     "DEFAULT_FLUSH_INTERVAL_SECONDS",
@@ -150,9 +153,17 @@ class QuotaStateStore:
 
     # --- internals ---------------------------------------------------------
 
-    async def _select(self, table: Any) -> list[dict[str, Any]]:
-        async with self._engine.connect() as connection:
+    async def _select(
+        self,
+        table: Any,
+        *,
+        connection: AsyncConnection | None = None,
+    ) -> list[dict[str, Any]]:
+        if connection is not None:
             result = await connection.execute(table.select())
+            return [dict(row) for row in result.mappings()]
+        async with self._engine.connect() as conn:
+            result = await conn.execute(table.select())
             return [dict(row) for row in result.mappings()]
 
     async def _upsert(
@@ -160,18 +171,32 @@ class QuotaStateStore:
         table: Any,
         rows: Sequence[Mapping[str, Any]],
         key: Sequence[str],
+        *,
+        connection: AsyncConnection | None = None,
     ) -> None:
         if not rows:
             return
-        async with self._engine.begin() as connection:
-            for row in rows:
-                statement = sqlite_insert(table).values(**row)
-                update = {name: statement.excluded[name] for name in row if name not in key}
-                statement = statement.on_conflict_do_update(
-                    index_elements=list(key),
-                    set_=update,
-                )
-                await connection.execute(statement)
+        if connection is not None:
+            await self._upsert_on(connection, table, rows, key)
+            return
+        async with self._engine.begin() as conn:
+            await self._upsert_on(conn, table, rows, key)
+
+    async def _upsert_on(
+        self,
+        connection: AsyncConnection,
+        table: Any,
+        rows: Sequence[Mapping[str, Any]],
+        key: Sequence[str],
+    ) -> None:
+        for row in rows:
+            statement = sqlite_insert(table).values(**row)
+            update = {name: statement.excluded[name] for name in row if name not in key}
+            statement = statement.on_conflict_do_update(
+                index_elements=list(key),
+                set_=update,
+            )
+            await connection.execute(statement)
 
 
 class PersistenceCoordinator:
@@ -183,7 +208,7 @@ class PersistenceCoordinator:
 
     def __init__(
         self,
-        store: QuotaStateStore,
+        store: QuotaRepository,
         snapshot: Callable[[], tuple[Sequence[Mapping[str, Any]], Sequence[Mapping[str, Any]]]],
         *,
         flush_interval: float = DEFAULT_FLUSH_INTERVAL_SECONDS,

@@ -16,14 +16,30 @@ to read, diff and paste into an issue.
 
 from __future__ import annotations
 
-from sqlalchemy import JSON, Boolean, Column, Float, Index, Integer, MetaData, String, Table
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    CheckConstraint,
+    Column,
+    Float,
+    Index,
+    Integer,
+    LargeBinary,
+    MetaData,
+    String,
+    Table,
+)
 
 __all__ = [
+    "audit_events_table",
+    "config_revisions_table",
     "cooldowns_table",
     "key_state_table",
+    "managed_configs_table",
     "metadata",
     "model_status_table",
     "models_table",
+    "provider_key_envelopes_table",
     "quota_windows_table",
     "request_logs_table",
     "telemetry_aggregates_table",
@@ -274,3 +290,71 @@ telemetry_observations_table = Table(
 """Per-request telemetry observations. Metadata only – no prompt or completion text
 (CONSTITUTION §9.1). Pruned by age (``retention_days``) and count (``max_observations``).
 """
+
+config_revisions_table = Table(
+    "config_revisions",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column("revision", Integer, nullable=False),
+    Column("updated_at", String, nullable=False),
+    CheckConstraint("id = 1", name="ck_config_revisions_singleton"),
+)
+"""Singleton row tracking the monotonic deployment configuration revision."""
+
+managed_configs_table = Table(
+    "managed_configs",
+    metadata,
+    Column("resource_type", String, primary_key=True, nullable=False),
+    Column("resource_key", String, primary_key=True, nullable=False),
+    Column("value", JSON, nullable=False),
+    Column("revision", Integer, nullable=False),
+    Column("created_at", String, nullable=False),
+    Column("updated_at", String, nullable=False),
+)
+"""Managed configuration overrides (providers, models, routing/quota/cooldown policies)."""
+
+provider_key_envelopes_table = Table(
+    "provider_key_envelopes",
+    metadata,
+    Column("provider", String, primary_key=True, nullable=False),
+    Column("alias", String, primary_key=True, nullable=False),
+    Column("schema_version", Integer, nullable=False),
+    Column("key_version_id", String, nullable=False),
+    Column("nonce", LargeBinary, nullable=False),
+    Column("ciphertext", LargeBinary, nullable=False),
+    Column("enabled", Boolean, nullable=False),
+    Column("revision", Integer, nullable=False),
+    Column("created_at", String, nullable=False),
+    Column("updated_at", String, nullable=False),
+    Index("ix_provider_key_envelopes_key_version_id", "key_version_id"),
+)
+"""Versioned AEAD ciphertext envelopes for managed provider keys (ADR-0015).
+
+Never stores plaintext or master encryption keys.
+"""
+
+audit_events_table = Table(
+    "audit_events",
+    metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("occurred_at", String, nullable=False, index=True),
+    Column("actor", String, nullable=False),
+    Column("action", String, nullable=False),
+    Column("resource_type", String, nullable=False),
+    Column("resource_id", String, nullable=False),
+    Column("outcome", String, nullable=False),
+    Column("correlation_id", String, nullable=False, index=True),
+    # Typed metadata only. There is deliberately no free-form JSON column: audit
+    # records must never be able to carry secrets or request content.
+    Column("revision", Integer, nullable=True),
+    Column("changed_fields", JSON, nullable=True),
+    Column("key_version_id", String, nullable=True),
+    Column("reason_code", String, nullable=True),
+    Index(
+        "ix_audit_events_resource_occurred_at",
+        "resource_type",
+        "resource_id",
+        "occurred_at",
+    ),
+)
+"""Append-only administrative and security audit events (metadata-only, no secrets)."""

@@ -47,19 +47,19 @@ implementing #28 ahead of #30.
 
 Boxes are checked when the design PR is merged, not when the drafts are written.
 
-- [ ] **T111: Author the M6 specification, implementation plan, task breakdown and
+- [x] **T111: Author the M6 specification, implementation plan, task breakdown and
   ADRs.** Record the Admin API surface, mandatory authentication, AES-256-GCM key
   storage, versioned rotation, runtime configuration model, audit privacy and
   retention, persistence evaluation, deployment model, and routing invariants.
   ADR-0014 records SQLite plus the storage boundary; ADR-0015 records encrypted key
   storage and rotation.
-- [ ] **T112: Evaluate persistence against demonstrated requirements and define the
+- [x] **T112: Evaluate persistence against demonstrated requirements and define the
   storage boundary.** Compare SQLite, Redis and PostgreSQL across semantics,
   concurrency, operations, container fit, migrations, performance, backup/recovery
   and Admin API fit. Select SQLite, define `StorageBackend`, record that no external
   service is introduced, and reconcile the roadmap's "selected and introduced"
   wording with the evidence. Confirm Redis is not a committed requirement.
-- [ ] **T113: Resolve design questions before key persistence.** Specify AES-256-GCM
+- [x] **T113: Resolve design questions before key persistence.** Specify AES-256-GCM
   with a runtime key ring, alias-only reads, on-demand decryption, managed-vs-
   environment precedence, no silent import or fallback, fail-closed rotation,
   configuration revisions and atomic snapshot publication, bounded audit retention,
@@ -103,19 +103,21 @@ adapter is the only registered implementation, and no provider key is stored yet
 
 - **T117:** Add runtime key-ring configuration and AES-256-GCM encryption through the
   maintained `cryptography` package. Implement the versioned envelope, nonce
-  generation, AAD binding (schema version, alias, provider, key-version id), and
+  generation, AAD binding (schema version, provider, alias, key-version id), and
   fail-closed parsing. Reject malformed or missing required key versions at startup.
 - **T118:** Add encrypted key create, read-metadata, disable and delete operations.
-  Reads return alias and metadata only; plaintext is accepted once at the Admin
+  Reads return provider, alias and metadata only; plaintext is accepted once at the Admin
   boundary, never logged or audited, and never stored. Resolve managed keys for
   dispatch on demand through the key manager, with no cross-request plaintext cache
-  and no fallback to an environment key for a managed alias.
+  and no fallback to an environment key for a managed `(provider, alias)`; deleting a
+  record restores any environment key for that pair. Every key lifecycle mutation
+  checks and advances the deployment configuration revision.
 - **T119:** Add key-version rotation: new writes use the active version, old records
   remain readable during overlap, re-encryption rewrites and verifies records, and a
   version is retired only when unreferenced. Removing a referenced version or starting
   without it fails closed without overwriting ciphertext.
 - **T120:** Test ciphertext integrity, tampering of nonce/ciphertext/AAD, wrong
-  key/version/alias, missing-key behavior, rotation overlap and retirement, dispatch
+  key/version/provider/alias, missing-key behavior, rotation overlap and retirement, dispatch
   decryption, and plaintext exclusion from storage, responses, logs and audit.
 
 **Batch 2 stop condition:** no provider-key plaintext or fragment appears in SQLite,
@@ -162,7 +164,8 @@ reads are secret-safe, and no mutation route exists yet.
   Exclude all secret and request content. Add bounded retention pruning as the sole
   delete path, defaulting to 90 days.
 - **T127:** Test runtime application without restart, in-flight snapshot isolation,
-  stale-revision conflicts, precedence and no-fallback behavior, capability
+  stale-revision conflicts (including provider-key lifecycle mutations), precedence
+  and no-fallback behavior, capability
   provenance validation, audit append-only/retention behavior, decryption-failure
   audit, and routing invariants/restart persistence after each mutation class.
 

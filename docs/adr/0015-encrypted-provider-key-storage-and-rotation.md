@@ -45,43 +45,47 @@ ciphertext, or a masked fragment.**
 
 1. **Construction.** AES-256-GCM, with a fresh 96-bit random nonce per encryption,
    a 128-bit tag, and additional authenticated data binding the envelope version,
-   alias, provider and key-version id. The implementation uses the maintained
+   provider, alias and key-version id. The implementation uses the maintained
    `cryptography` package, which is added to runtime dependencies in Batch 2 before
    the first key is persisted. Custom cryptography is prohibited. If the Batch 2
    dependency check rejects `cryptography`, the only permitted substitute is
    ChaCha20-Poly1305 via another maintained library, recorded as an amendment to
    this ADR; the envelope and rotation design do not change.
 2. **Envelope.** The stored record is self-describing and versioned: schema version,
-   alias, provider, key-version id, nonce, ciphertext (with tag), and timestamps.
-   The alias is stable and is the operator-facing identifier. Ciphertext is bound to
-   its alias, provider and key version, so a record cannot be transplanted onto
-   another credential.
+   provider, alias, key-version id, nonce, ciphertext (with tag), and timestamps. A
+   key is identified by the pair `(provider, alias)`: the alias is stable and unique
+   within its provider, and is the operator-facing identifier inside that provider.
+   The same alias under two providers is two distinct credentials. Ciphertext is
+   bound to its provider, alias and key version, so a record cannot be transplanted
+   onto another credential or provider.
 3. **Key ring.** Master keys are supplied at runtime from environment variables or a
    mounted secret, never from the database, image or repository. The ring has one
    active version for new writes and any retained older versions for decryption. The
    Admin API bearer credential is a separate secret and cannot decrypt provider
    keys.
-4. **Read behaviour.** Admin reads return the alias and metadata only. There is no
+4. **Read behaviour.** Admin reads return the provider, alias and metadata only. There is no
    plaintext, no ciphertext, and no masked suffix such as `sk-...abcd`. The alias is
    sufficient for an operator to identify a credential; any fragment of the secret
    reduces its entropy for no operational gain. #28 has been aligned with this
    contract.
 5. **Write path.** The Admin API accepts a provider key once over the authenticated
    administrative channel, validates the surrounding metadata, encrypts it, persists
-   the envelope, and returns the alias. The plaintext is not written to disk, logs,
+   the envelope, and returns the provider and alias. The plaintext is not written to disk, logs,
    audit records, error bodies or traces, and is not retained after the request.
-6. **Dispatch path.** The existing key manager resolves a selected alias to its
-   managed record; the secret store decrypts the envelope on demand for that
+6. **Dispatch path.** The existing key manager resolves a selected `(provider, alias)`
+   to its managed record; the secret store decrypts the envelope on demand for that
    dispatch. Plaintext exists only in process memory for the duration of the call and
    is not cached across requests. If decryption fails, that credential is unusable;
    the request follows the existing error and fallback rules rather than using a
    different secret.
-7. **Source precedence.** A managed record is authoritative for its alias.
-   Environment-supplied keys remain a bootstrap and legacy source for aliases with
-   no managed record. Environment keys are never silently imported into the
-   database; an import is an explicit operator action. A managed record that is
-   disabled or cannot be decrypted does not silently fall back to an environment key
-   of the same alias.
+7. **Source precedence.** A managed record is authoritative for its `(provider, alias)`.
+   Environment-supplied keys remain a bootstrap and legacy source for pairs with no
+   managed record. Environment keys are never silently imported into the database;
+   an import is an explicit operator action. A managed record that is disabled or
+   cannot be decrypted does not silently fall back to an environment key of the same
+   pair. Deleting a managed record removes the override, so an existing environment
+   key for that pair becomes usable again; disabling the record is the way to keep
+   it suppressed.
 8. **Rotation.** New writes use the active key version. Reads use the record's
    version. Re-encryption rewrites records from an older version to the active one,
    verifies that each rewritten record decrypts, and only then may the old version be
@@ -89,8 +93,9 @@ ciphertext, or a masked fragment.**
    referenced version, fails closed and leaves the ciphertext intact.
 9. **Audit.** Key creation, rotation, disable, delete, failed authentication and
    decryption failures produce content-free audit or security records naming the
-   alias, provider, key version, action and outcome. They never contain key
-   material, a fragment of it, or the master key.
+   provider, alias, key version, action and outcome. Audit metadata is a closed set
+   of typed fields, not free-form JSON. They never contain key material, a fragment
+   of it, or the master key.
 10. **Security boundary.** This protects at-rest copies: the database, volume
     snapshots, backups and image layers. It does not protect against a compromised
     process or host that can read the master key. No HSM or external KMS is
@@ -203,7 +208,8 @@ of at-rest encryption; a database or volume copy would then contain both halves.
 Discharged when:
 
 1. A sentinel plaintext key never appears in the database, logs, audit records,
-   error bodies or Admin read responses; reads return alias and metadata only.
+   error bodies or Admin read responses; reads return provider, alias and metadata
+   only.
 2. Tampering with the ciphertext, nonce or associated data, or using the wrong key,
    version or alias, fails closed without modifying the stored record.
 3. Rotation with an overlap period decrypts old records, writes new records under the
@@ -214,6 +220,7 @@ Discharged when:
 5. A restart with the same master keys restores provider-key usability; a missing
    master key does not fall back silently.
 6. Dispatch decrypts a managed key on demand and routes normally; a disabled or
-   undecryptable managed alias does not fall back to an environment key.
+   undecryptable managed key does not fall back to an environment key for the same
+   `(provider, alias)`, while deleting the managed record restores it.
 7. `make check` and the container build/smoke workflow are green, including a
    dependency and licence check for the encryption library.
