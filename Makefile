@@ -41,6 +41,7 @@ test:
 ## reach a provider and therefore cannot spend quota. A developer shell usually
 ## has one set, so this reproduces that condition rather than trusting it.
 test-hermetic:
+	@unset $$(env | sed -n 's/^\(ROUTER_KEY_RING_[A-Za-z0-9_]*\)=.*/\1/p'); \
 	env -u GOOGLE_KEY_PRIMARY -u GOOGLE_KEY_SECONDARY \
 	    -u MISTRAL_KEY_PRIMARY -u MISTRAL_KEY_SECONDARY \
 	    $(UV) run pytest -v

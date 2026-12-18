@@ -40,6 +40,7 @@ from free_router.storage.models import (
     ObservationSummary,
     ProviderKeyEnvelopeRecord,
     ProviderKeyMetadata,
+    ReencryptedEnvelope,
     StorageHealth,
 )
 from free_router.telemetry.persistence import TelemetryStore
@@ -541,6 +542,53 @@ class SqliteProviderKeyRepository:
             return new_rev
 
         return int(await self._run_write(_op, "delete_key_envelope"))
+
+    async def reencrypt_envelopes(
+        self,
+        updates: Sequence[ReencryptedEnvelope],
+        *,
+        expected_revision: int,
+        now: datetime | None = None,
+    ) -> int:
+        ts = _utc_now(now).isoformat()
+
+        async def _op(conn: AsyncConnection) -> int:
+            if not updates:
+                res = await conn.execute(
+                    sa.select(config_revisions_table.c.revision).where(
+                        config_revisions_table.c.id == 1
+                    )
+                )
+                actual = res.scalar_one_or_none()
+                if actual != expected_revision:
+                    raise RevisionConflictError(
+                        expected_revision=expected_revision,
+                        actual_revision=int(actual) if actual is not None else None,
+                    )
+                return int(actual)
+
+            new_rev = await _advance_revision_on(conn, expected_revision=expected_revision, ts=ts)
+            for item in updates:
+                res = await conn.execute(
+                    provider_key_envelopes_table.update()
+                    .where(
+                        provider_key_envelopes_table.c.provider == item.provider,
+                        provider_key_envelopes_table.c.alias == item.alias,
+                    )
+                    .values(
+                        schema_version=item.schema_version,
+                        key_version_id=item.key_version_id,
+                        nonce=item.nonce,
+                        ciphertext=item.ciphertext,
+                        revision=new_rev,
+                        updated_at=ts,
+                    )
+                )
+                if res.rowcount == 0:
+                    raise RecordNotFoundError("provider_key", f"{item.provider}/{item.alias}")
+            return new_rev
+
+        return int(await self._run_write(_op, "reencrypt_key_envelopes"))
 
 
 _KEY_METADATA_COLUMNS = (

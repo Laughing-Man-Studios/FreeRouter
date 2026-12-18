@@ -20,6 +20,7 @@ from free_router.storage.models import (
     ObservationSummary,
     ProviderKeyEnvelopeRecord,
     ProviderKeyMetadata,
+    ReencryptedEnvelope,
     StorageHealth,
 )
 
@@ -169,6 +170,16 @@ class ProviderKeyRepository(Protocol):
         now: datetime | None = None,
     ) -> int:
         """Atomically check/bump the revision and delete a managed provider key."""
+        ...
+
+    async def reencrypt_envelopes(
+        self,
+        updates: Sequence[ReencryptedEnvelope],
+        *,
+        expected_revision: int,
+        now: datetime | None = None,
+    ) -> int:
+        """Atomically check/bump the revision once and update re-encrypted envelopes."""
         ...
 
 

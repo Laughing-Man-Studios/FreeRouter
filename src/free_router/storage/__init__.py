@@ -23,6 +23,7 @@ from free_router.storage.models import (
     ObservationSummary,
     ProviderKeyEnvelopeRecord,
     ProviderKeyMetadata,
+    ReencryptedEnvelope,
     StorageHealth,
 )
 from free_router.storage.protocol import (
@@ -53,6 +54,7 @@ __all__ = [
     "ProviderKeyRepository",
     "QuotaRepository",
     "RecordNotFoundError",
+    "ReencryptedEnvelope",
     "RevisionConflictError",
     "StorageBackend",
     "StorageError",

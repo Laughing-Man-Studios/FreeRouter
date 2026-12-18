@@ -16,6 +16,7 @@ dependencies = [
     # which pydantic-settings cannot load as they are not declared fields.
     "python-dotenv",
     "httpx",
+    "cryptography",
     "aiosqlite",
     "alembic",
     # `[asyncio]` pulls greenlet, which SQLAlchemy's async layer requires.
