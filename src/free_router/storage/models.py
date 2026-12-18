@@ -24,6 +24,7 @@ __all__ = [
     "ObservationSummary",
     "ProviderKeyEnvelopeRecord",
     "ProviderKeyMetadata",
+    "ReencryptedEnvelope",
     "StorageHealth",
 ]
 
@@ -84,6 +85,25 @@ class ProviderKeyEnvelopeRecord:
             f"schema_version={self.schema_version!r}, key_version_id={self.key_version_id!r}, "
             f"nonce=<redacted>, ciphertext=<redacted>, enabled={self.enabled!r}, "
             f"revision={self.revision!r})"
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ReencryptedEnvelope:
+    """Re-encrypted envelope payload for single-transaction key-version rotation."""
+
+    provider: str
+    alias: str
+    schema_version: int
+    key_version_id: str
+    nonce: bytes
+    ciphertext: bytes
+
+    def __repr__(self) -> str:
+        return (
+            f"ReencryptedEnvelope(provider={self.provider!r}, alias={self.alias!r}, "
+            f"schema_version={self.schema_version!r}, key_version_id={self.key_version_id!r}, "
+            "nonce=<redacted>, ciphertext=<redacted>)"
         )
 
 

@@ -37,13 +37,18 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pydantic import SecretStr
 
 from free_router.core.timestamps import to_iso
+from free_router.keys.errors import ManagedKeyDisabledError, ManagedKeyNotFoundError
+
+if TYPE_CHECKING:
+    from free_router.keys.store import SecretStore
 
 __all__ = [
+    "KeyDescriptor",
     "KeyManager",
     "KeyRef",
     "KeySelection",
@@ -113,10 +118,36 @@ class KeyRef:
 
 
 @dataclass(frozen=True, slots=True)
+class KeyDescriptor:
+    """Secret-free credential slot returned by :meth:`KeyManager.select`."""
+
+    alias: str
+    provider: str
+    model_id: str
+    managed: bool = False
+    enabled: bool = True
+
+    @property
+    def pool_key(self) -> tuple[str, str]:
+        """The ``(provider, model_id)`` pool this key belongs to."""
+        return (self.provider, self.model_id)
+
+    def describe(self) -> str:
+        """Render for a log line. Never includes secret material."""
+        return f"key_alias={self.alias}"
+
+    def __repr__(self) -> str:
+        return (
+            f"KeyDescriptor(alias={self.alias!r}, provider={self.provider!r}, "
+            f"model_id={self.model_id!r}, managed={self.managed!r}, enabled={self.enabled!r})"
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class KeySelection:
     """A selection result, carrying the reason for the log field."""
 
-    key: KeyRef | None
+    key: KeyDescriptor | KeyRef | None
     reason: SelectionReason
 
     def describe(self) -> str:
@@ -126,10 +157,35 @@ class KeySelection:
 
 
 @dataclass(slots=True)
+class _Slot:
+    """Internal per-pool slot metadata (never stores managed plaintext)."""
+
+    alias: str
+    provider: str
+    model_id: str
+    managed: bool = False
+    enabled: bool = True
+
+    @property
+    def pool_key(self) -> tuple[str, str]:
+        """The ``(provider, model_id)`` pool this slot belongs to."""
+        return (self.provider, self.model_id)
+
+    def to_descriptor(self) -> KeyDescriptor:
+        return KeyDescriptor(
+            alias=self.alias,
+            provider=self.provider,
+            model_id=self.model_id,
+            managed=self.managed,
+            enabled=self.enabled,
+        )
+
+
+@dataclass(slots=True)
 class _Pool:
     """Per-``(provider, model)`` credential state."""
 
-    keys: list[KeyRef]
+    keys: list[_Slot]
     last_used: dict[str, int] = field(default_factory=dict)
     """Ordinal of each key's most recent use.
 
@@ -155,35 +211,55 @@ class KeyManager:
 
     def __init__(
         self,
-        material: Mapping[tuple[str, str], Mapping[str, SecretStr]],
+        material: Mapping[tuple[str, str], Mapping[str, SecretStr | str]],
         *,
         clock: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], float] = time.time,
+        secret_store: SecretStore | None = None,
+        managed_overrides: Mapping[tuple[str, str], bool] | None = None,
     ) -> None:
-        """Build a manager from resolved key material.
+        """Build a manager from resolved key material and optional managed overrides.
 
-        Args:
-            material: Key material keyed by ``(provider, model_id)`` then alias,
-                as returned by ``Config.resolve_key_material()``.
-            clock: Monotonic time source, injected so tests do not sleep and so
-                ordering does not depend on wall-clock adjustments.
-            wall_clock: Wall-clock source, used only to stamp persisted rows.
-                Ordering stays on the monotonic clock; durations are measured
-                there because it is immune to an NTP step.
+        Environment material is captured once at construction and retained per
+        ``(provider, alias)`` so deleting a managed record can restore its
+        environment bootstrap key without re-reading process state or files.
         """
+        self._secret_store = secret_store
+        overrides = dict(managed_overrides or {})
+        self._env_secrets: dict[tuple[str, str], SecretStr] = {}
         self._pools: dict[tuple[str, str], _Pool] = {}
+
         for (provider, model_id), slots in material.items():
-            self._pools[(provider, model_id)] = _Pool(
-                keys=[
-                    KeyRef(
-                        alias=alias,
-                        provider=provider,
-                        model_id=model_id,
-                        secret=secret,
+            pool_slots: list[_Slot] = []
+            for alias, raw_secret in slots.items():
+                pair = (provider, alias)
+                secret_val = (
+                    raw_secret if isinstance(raw_secret, SecretStr) else SecretStr(str(raw_secret))
+                )
+                if pair in overrides:
+                    if secret_val.get_secret_value():
+                        self._env_secrets[pair] = secret_val
+                    pool_slots.append(
+                        _Slot(
+                            alias=alias,
+                            provider=provider,
+                            model_id=model_id,
+                            managed=True,
+                            enabled=overrides[pair],
+                        )
                     )
-                    for alias, secret in slots.items()
-                ]
-            )
+                else:
+                    self._env_secrets[pair] = secret_val
+                    pool_slots.append(
+                        _Slot(
+                            alias=alias,
+                            provider=provider,
+                            model_id=model_id,
+                            managed=False,
+                            enabled=True,
+                        )
+                    )
+            self._pools[(provider, model_id)] = _Pool(keys=pool_slots)
         self._clock = clock
         self._wall_clock = wall_clock
         self._sequence = 0
@@ -232,12 +308,14 @@ class KeyManager:
             if pool is None or not pool.keys:
                 return KeySelection(None, SelectionReason.NONE_AVAILABLE)
 
-            eligible = [key for key in pool.keys if key.alias not in pool.suspended]
+            eligible = [
+                slot for slot in pool.keys if slot.enabled and slot.alias not in pool.suspended
+            ]
             if not eligible:
                 return KeySelection(None, SelectionReason.NONE_AVAILABLE)
 
             if len(eligible) == 1:
-                return KeySelection(eligible[0], SelectionReason.ONLY_KEY)
+                return KeySelection(eligible[0].to_descriptor(), SelectionReason.ONLY_KEY)
 
             # An unused key sorts least-recently-used first, which is the correct
             # bootstrap: a fresh process tries each key once before settling on
@@ -245,11 +323,89 @@ class KeyManager:
             # keys have genuinely never been used, so selection is deterministic.
             chosen = min(
                 eligible,
-                key=lambda key: (pool.last_used.get(key.alias, -1), key.alias),
+                key=lambda slot: (pool.last_used.get(slot.alias, -1), slot.alias),
             )
-            return KeySelection(chosen, SelectionReason.LEAST_RECENTLY_USED)
+            return KeySelection(chosen.to_descriptor(), SelectionReason.LEAST_RECENTLY_USED)
 
-    async def mark_used(self, key: KeyRef) -> None:
+    async def resolve_key(self, selected: KeyDescriptor | KeyRef) -> KeyRef:
+        """Resolve a selected credential slot to an ephemeral :class:`KeyRef` for dispatch.
+
+        Managed slots are decrypted on demand via :class:`SecretStore` with no
+        cross-request plaintext cache and no fallback to environment keys when
+        disabled or undecryptable. Environment-backed slots never touch the
+        secret store. Deleting a managed record restores any environment key
+        captured for ``(provider, alias)`` at startup.
+        """
+        if isinstance(selected, KeyRef):
+            return selected
+
+        pair = (selected.provider, selected.alias)
+        env_secret = self._env_secrets.get(pair)
+
+        if selected.managed:
+            if self._secret_store is None:
+                raise ManagedKeyNotFoundError(selected.provider, selected.alias)
+            try:
+                secret = await self._secret_store.resolve_plaintext(
+                    selected.provider, selected.alias
+                )
+            except ManagedKeyNotFoundError:
+                if env_secret is None:
+                    raise
+                return KeyRef(
+                    alias=selected.alias,
+                    provider=selected.provider,
+                    model_id=selected.model_id,
+                    secret=env_secret,
+                )
+            return KeyRef(
+                alias=selected.alias,
+                provider=selected.provider,
+                model_id=selected.model_id,
+                secret=secret,
+            )
+
+        if not selected.enabled:
+            raise ManagedKeyDisabledError(selected.provider, selected.alias)
+        if env_secret is None:
+            raise ManagedKeyNotFoundError(selected.provider, selected.alias)
+        return KeyRef(
+            alias=selected.alias,
+            provider=selected.provider,
+            model_id=selected.model_id,
+            secret=env_secret,
+        )
+
+    async def sync_managed_state(
+        self,
+        provider: str,
+        alias: str,
+        *,
+        enabled: bool | None,
+    ) -> None:
+        """Update in-memory slot eligibility after a managed key lifecycle change.
+
+        ``enabled=None`` indicates the managed record was deleted, restoring
+        eligibility for any environment key for ``(provider, alias)``.
+        """
+        async with self._lock:
+            for (pool_provider, _model_id), pool in self._pools.items():
+                if pool_provider != provider:
+                    continue
+                for slot in pool.keys:
+                    if slot.alias != alias:
+                        continue
+                    if enabled is None:
+                        slot.managed = False
+                        slot.enabled = True
+                        pool.suspended.discard(alias)
+                    else:
+                        slot.managed = True
+                        slot.enabled = enabled
+                        if enabled:
+                            pool.suspended.discard(alias)
+
+    async def mark_used(self, key: KeyDescriptor | KeyRef) -> None:
         """Record a successful dispatch, making this key most recently used."""
         async with self._lock:
             pool = self._pools.get(key.pool_key)

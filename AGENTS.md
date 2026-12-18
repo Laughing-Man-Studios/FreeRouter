@@ -82,6 +82,16 @@ under *Continuous integration*.
 Batch PRs target the milestone's integration branch (`M1`, `M2`, ...),
 never `main`.
 
+Every PR must have its metadata fields filled out before it is opened or
+treated as ready for review, including the GitHub milestone. Mirror the
+established PR conventions: set the base branch to the milestone branch,
+complete the title and body with summary and verification, set the
+milestone (`--milestone`), apply the matching labels (`type:task`,
+`milestone:M<N>`, area and effort labels where appropriate), and place
+the PR on the project board with the correct status. Read the fields back
+with `gh pr view <number> --json ...`; a null milestone or missing field
+means the PR is not ready.
+
 Closing a milestone includes opening an integration PR from the
 milestone branch into `main`. This is a required step of close-out, not
 an optional courtesy:

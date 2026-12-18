@@ -22,18 +22,25 @@ import httpx
 from fastapi import FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncEngine
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from free_router.api.health import health_router
 from free_router.api.models_route import router as models_router
 from free_router.api.routes import router
-from free_router.core.config import Config, ConfigError, TelemetryConfig, load_config
+from free_router.core.config import (
+    Config,
+    ConfigError,
+    TelemetryConfig,
+    load_config,
+)
 from free_router.core.debug_logging import configure_debug_payload_logging
 from free_router.core.dispatch import Dispatcher
 from free_router.core.exceptions import (
     CapabilityUnsatisfiableError,
     ContextWindowExceededError,
+    CredentialUnavailableError,
     NoAvailableCapacityError,
     PersistenceUnavailableError,
     ProviderAuthError,
@@ -52,7 +59,9 @@ from free_router.core.exceptions import (
 from free_router.core.logging import configure_logging, log_context
 from free_router.core.telemetry import TelemetryRecorder
 from free_router.db.engine import DatabaseInitializationError, init_db_engine
+from free_router.keys.keyring import KeyRing, load_key_ring_from_env
 from free_router.keys.manager import KeyManager
+from free_router.keys.store import SecretStore
 from free_router.quota.breaker import ContextBreaker
 from free_router.quota.cooldown import CooldownManager
 from free_router.quota.dimensions import QuotaDimension
@@ -119,6 +128,7 @@ PROVIDER_ERROR_STATUS_MAP: dict[type[RouterBaseError], int] = {
     ProviderDailyQuotaExhaustedError: 429,
     ProviderRateLimitError: 429,
     NoAvailableCapacityError: 503,
+    CredentialUnavailableError: 503,
     PersistenceUnavailableError: 503,
     RetriesExhaustedError: 503,
     ProviderAuthError: 401,
@@ -151,7 +161,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # debug handler can never be the reason the operational one is misconfigured.
     configure_debug_payload_logging()
 
-    app.state.config = await _startup_step("config_invalid", _load_config)
+    app.state.config = await _startup_step(
+        "config_invalid", lambda: _load_config(resolve_keys=False)
+    )
     app.state.db_engine = await _startup_step("database_init_failed", _init_database)
 
     telemetry_cfg = app.state.config.telemetry
@@ -173,6 +185,16 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     )
     app.state.storage = storage
     quota_store = storage.quotas
+
+    key_ring = await _startup_step("key_ring_invalid", _load_key_ring)
+    secret_store = SecretStore(storage, key_ring)
+    await _startup_step("key_ring_invalid", secret_store.validate_startup)
+    app.state.secret_store = secret_store
+
+    material, managed_overrides = await _startup_step(
+        "config_invalid",
+        lambda: _resolve_startup_key_pools(app.state.config, secret_store),
+    )
 
     # Built after the HTTP client so the dispatcher can hold it, and after config
     # so a missing credential has already aborted startup. Every collaborator is
@@ -198,6 +220,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.http_client,
         quota_store,
         telemetry=app.state.telemetry_recorder,
+        secret_store=secret_store,
+        material=material,
+        managed_overrides=managed_overrides,
     )
 
     # Restored **before** the listener accepts anything. A request dispatched
@@ -256,9 +281,27 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         logger.info("shutdown_completed", extra={"event": "shutdown_completed"})
 
 
-async def _load_config() -> Config:
+async def _load_config(*, resolve_keys: bool = True) -> Config:
     """Load configuration. Exists to give every startup step one signature."""
-    return load_config()
+    return load_config(resolve_keys=resolve_keys)
+
+
+async def _load_key_ring() -> KeyRing:
+    """Load runtime master key ring from environment or mounted JSON file."""
+    return load_key_ring_from_env()
+
+
+async def _resolve_startup_key_pools(
+    config: Config,
+    secret_store: SecretStore,
+) -> tuple[dict[tuple[str, str], dict[str, SecretStr]], dict[tuple[str, str], bool]]:
+    """Resolve model key pools, giving managed records precedence over environment."""
+    managed_records = await secret_store.list_key_metadata()
+    managed_overrides: dict[tuple[str, str], bool] = {
+        (rec.provider, rec.alias): rec.enabled for rec in managed_records
+    }
+    material = config.resolve_key_material(managed_pairs=managed_overrides.keys())
+    return material, managed_overrides
 
 
 def _build_dispatcher(
@@ -267,6 +310,9 @@ def _build_dispatcher(
     store: QuotaRepository,
     *,
     telemetry: TelemetryRecorder | None = None,
+    secret_store: SecretStore | None = None,
+    material: Mapping[tuple[str, str], Mapping[str, SecretStr]] | None = None,
+    managed_overrides: Mapping[tuple[str, str], bool] | None = None,
 ) -> Dispatcher:
     """Construct the dispatcher's whole object graph from configuration.
 
@@ -287,8 +333,13 @@ def _build_dispatcher(
     durations = {
         (entry.provider, entry.provider_id): entry.cooldown_seconds for entry in config.models
     }
+    resolved_material = material if material is not None else config.resolve_key_material()
     return Dispatcher(
-        key_manager=KeyManager(config.resolve_key_material()),
+        key_manager=KeyManager(
+            resolved_material,
+            secret_store=secret_store,
+            managed_overrides=managed_overrides,
+        ),
         quota=QuotaTracker(
             dimensions,
             safety_margin=config.quota.estimation_safety_margin,

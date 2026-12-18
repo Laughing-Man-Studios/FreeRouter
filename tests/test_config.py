@@ -166,6 +166,32 @@ def test_unrelated_dotenv_keys_are_ignored(
     )
 
 
+def test_managed_pair_may_omit_environment_key(
+    write_config: Callable[..., Path],
+):
+    """A managed record is authoritative, so its alias needs no env variable."""
+    write_config()
+
+    config = load_config(resolve_keys=False)
+    material = config.resolve_key_material(managed_pairs={("google", "primary")})
+
+    assert material[("google", "gemini-3.5-flash-lite")]["primary"].get_secret_value() == ""
+
+
+def test_managed_pair_retains_environment_material_for_restore(
+    write_config: Callable[..., Path],
+    set_api_key: Callable[..., str],
+):
+    """Environment material is still resolved for a managed pair when present."""
+    write_config()
+    key = set_api_key("env-bootstrap-key")
+
+    config = load_config(resolve_keys=False)
+    material = config.resolve_key_material(managed_pairs={("google", "primary")})
+
+    assert material[("google", "gemini-3.5-flash-lite")]["primary"].get_secret_value() == key
+
+
 def test_missing_api_key_fails_fast(write_config: Callable[..., Path]):
     """Scenario 2: the router refuses to start without the declared key.
 
