@@ -81,6 +81,16 @@ one active version for new writes plus any retained versions for decryption. It 
 independent of the Admin API bearer credential and is never stored in the database,
 image or repository.
 
+The environment form is `ROUTER_KEY_RING_ACTIVE` for the active key-version id and
+`ROUTER_KEY_RING_<VERSION>` for each key, where the suffix is the id upper-cased and
+the value is standard base64 for exactly 32 bytes. `ROUTER_KEY_RING_FILE` is the
+alternative mounted-secret form and carries the same information as JSON:
+`{"active": "v1", "keys": {"v1": "<base64 32-byte key>"}}`. The two forms are
+mutually exclusive. Version ids are lowercase letters, digits and underscores.
+Startup validates the configured ring; a persisted envelope referring to an
+unconfigured version fails startup closed. The ring may be absent only while no
+managed envelope exists.
+
 Provider-key reads return the provider, alias and metadata only. The submit path
 accepts plaintext once, encrypts it, persists the envelope and returns the provider
 and alias. The key manager resolves the selected `(provider, alias)` to a managed
@@ -96,9 +106,15 @@ again; disabling the record is the way to keep it suppressed.
 
 Rotation rewrites records from an older key version to the active version, verifies
 each rewritten record, and only then permits the old version to be retired. A missing
-or malformed key version fails closed and leaves ciphertext intact. Every key
-lifecycle mutation checks and advances the deployment revision in the same unit of
-work as its audit event.
+or malformed key version fails closed and leaves ciphertext intact. A rotation run is
+one transaction and advances the deployment revision once; it checks the caller's
+expected revision before rewriting anything, and a stale revision aborts the run.
+
+Batch 2 implements the secret store as an internal service layer only: no
+`/admin/v1/` route is exposed and the service does not write audit events itself.
+Batch 4 is the first caller, and it wraps each externally reachable key mutation and
+its audit event in one unit of work. No administrative mutation route exists before
+that wrapper, so the no-mutation-without-audit rule is never bypassed.
 
 ## Components Affected
 
@@ -204,12 +220,15 @@ never blocks request serving.
 
 ### Batch 2 — encrypted key storage and rotation
 
+- Key-ring configuration from environment variables and the mounted JSON file,
+  including malformed keys, a missing active version and an envelope referencing an
+  unconfigured version, fails at startup without changing ciphertext.
 - AES-256-GCM round trip; ciphertext, nonce and AAD tampering fail closed.
 - Wrong key version, wrong alias/provider AAD, and missing key fail closed without
   modifying the record.
 - Rotation with overlap, re-encryption, verification and retirement; removing a
-  referenced version fails; each rotation step advances or checks the deployment
-  revision and a stale rotation is rejected.
+  referenced version fails; a rotation run advances the deployment revision once and
+  a stale rotation is rejected before any ciphertext changes.
 - Sentinel plaintext is absent from database rows, logs, audit records, error bodies
   and read responses; reads return provider, alias and metadata only.
 - Dispatch decrypts on demand; disabled or undecryptable managed keys do not fall back
