@@ -10,6 +10,8 @@ envelope, including FastAPI's own validation and HTTP errors, so a client never
 receives an HTML error page.
 """
 
+import asyncio
+import contextlib
 import logging
 import os
 import time
@@ -22,18 +24,34 @@ import httpx
 from fastapi import FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncEngine
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from free_router.api.admin_auth import require_admin_auth
+from free_router.api.admin_routes import admin_router
 from free_router.api.health import health_router
 from free_router.api.models_route import router as models_router
 from free_router.api.routes import router
-from free_router.core.config import Config, ConfigError, load_config
+from free_router.core.admin import (
+    AdminBaseError,
+    AdminService,
+    rejection_was_recorded,
+    reset_rejection_marker,
+)
+from free_router.core.admin_auth import AdminCredential, load_admin_credential_from_env
+from free_router.core.config import (
+    Config,
+    ConfigError,
+    TelemetryConfig,
+    load_config,
+)
 from free_router.core.debug_logging import configure_debug_payload_logging
 from free_router.core.dispatch import Dispatcher
 from free_router.core.exceptions import (
     CapabilityUnsatisfiableError,
     ContextWindowExceededError,
+    CredentialUnavailableError,
     NoAvailableCapacityError,
     PersistenceUnavailableError,
     ProviderAuthError,
@@ -50,19 +68,29 @@ from free_router.core.exceptions import (
     ValidationError,
 )
 from free_router.core.logging import configure_logging, log_context
+from free_router.core.snapshot import (
+    RuntimeSnapshot,
+    build_candidate_snapshot,
+    build_effective_config,
+    cooldown_durations_from_config,
+    dimensions_from_config,
+)
 from free_router.core.telemetry import TelemetryRecorder
 from free_router.db.engine import DatabaseInitializationError, init_db_engine
+from free_router.keys.keyring import KeyRing, load_key_ring_from_env
 from free_router.keys.manager import KeyManager
+from free_router.keys.store import SecretStore
 from free_router.quota.breaker import ContextBreaker
 from free_router.quota.cooldown import CooldownManager
 from free_router.quota.dimensions import QuotaDimension
 from free_router.quota.persistence import (
     PersistenceCoordinator,
-    QuotaStateStore,
     RestoreReport,
 )
 from free_router.quota.tracker import QuotaTracker
-from free_router.telemetry import TelemetryStore
+from free_router.storage import QuotaRepository
+from free_router.storage.protocol import StorageBackend
+from free_router.storage.sqlite import SqliteStorageBackend
 
 logger = logging.getLogger(__name__)
 
@@ -119,6 +147,7 @@ PROVIDER_ERROR_STATUS_MAP: dict[type[RouterBaseError], int] = {
     ProviderDailyQuotaExhaustedError: 429,
     ProviderRateLimitError: 429,
     NoAvailableCapacityError: 503,
+    CredentialUnavailableError: 503,
     PersistenceUnavailableError: 503,
     RetriesExhaustedError: 503,
     ProviderAuthError: 401,
@@ -151,12 +180,37 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # debug handler can never be the reason the operational one is misconfigured.
     configure_debug_payload_logging()
 
-    app.state.config = await _startup_step("config_invalid", _load_config)
+    app.state.admin_credential = await _startup_step("config_invalid", _load_admin_credential)
+    app.state.base_config = await _startup_step(
+        "config_invalid", lambda: _load_config(resolve_keys=False)
+    )
+    app.state.config = app.state.base_config
     app.state.db_engine = await _startup_step("database_init_failed", _init_database)
 
-    # The store is built over the lifespan-owned engine, so every component that
-    # writes through to durable state shares one connection pool and one file.
-    quota_store = QuotaStateStore(app.state.db_engine)
+    telemetry_cfg = app.state.base_config.telemetry
+    telemetry_defaults = TelemetryConfig()
+    telemetry_retention_days = (
+        telemetry_cfg.retention_days
+        if telemetry_cfg is not None
+        else telemetry_defaults.retention_days
+    )
+    telemetry_max_observations = (
+        telemetry_cfg.max_observations
+        if telemetry_cfg is not None
+        else telemetry_defaults.max_observations
+    )
+    storage = SqliteStorageBackend(
+        app.state.db_engine,
+        telemetry_retention_days=telemetry_retention_days,
+        telemetry_max_observations=telemetry_max_observations,
+    )
+    app.state.storage = storage
+    quota_store = storage.quotas
+
+    key_ring = await _startup_step("key_ring_invalid", _load_key_ring)
+    secret_store = SecretStore(storage, key_ring)
+    await _startup_step("key_ring_invalid", secret_store.validate_startup)
+    app.state.secret_store = secret_store
 
     # Built after the HTTP client so the dispatcher can hold it, and after config
     # so a missing credential has already aborted startup. Every collaborator is
@@ -170,25 +224,67 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # rather than a private attribute mutated after construction. When the block
     # is absent, the recorder is None and dispatch preserves exact M4 behaviour.
     app.state.telemetry_recorder = None
-    telemetry_cfg = app.state.config.telemetry
     if telemetry_cfg is not None:
-        tele_store = TelemetryStore(
-            app.state.db_engine,
-            retention_days=telemetry_cfg.retention_days,
-            max_observations=telemetry_cfg.max_observations,
-        )
-        recorder = TelemetryRecorder(store=tele_store, config=telemetry_cfg)
+        recorder = TelemetryRecorder(store=storage.metrics, config=telemetry_cfg)
         # Restore before serving and before the writer starts: a request must
         # rank against the estimate the previous process left behind.
         await recorder.restore()
         app.state.telemetry_recorder = recorder
 
-    app.state.dispatcher = _build_dispatcher(
-        app.state.config,
-        app.state.http_client,
-        quota_store,
-        telemetry=app.state.telemetry_recorder,
+    managed_records = await _startup_step("config_invalid", lambda: _load_managed_configs(storage))
+    managed_keys = await _startup_step("key_ring_invalid", lambda: _load_managed_keys(storage))
+    current_revision = await _startup_step(
+        "config_invalid", lambda: _load_current_revision(storage)
     )
+    initial_snapshot = await _startup_step(
+        "config_invalid",
+        lambda: _build_initial_snapshot(
+            base_config=app.state.base_config,
+            managed_records=managed_records,
+            managed_keys=managed_keys,
+            revision=current_revision,
+            secret_store=secret_store,
+            quota_store=quota_store,
+            http_client=app.state.http_client,
+            telemetry=app.state.telemetry_recorder,
+        ),
+    )
+    app.state.runtime_snapshot = initial_snapshot
+    app.state.config = initial_snapshot.config
+    app.state.dispatcher = initial_snapshot.dispatcher
+    shared_quota = initial_snapshot.dispatcher.quota
+    shared_cooldown = initial_snapshot.dispatcher.cooldown
+    shared_breaker = initial_snapshot.dispatcher.breaker
+
+    admin_service = AdminService(
+        storage=storage,
+        secret_store=secret_store,
+        base_config=app.state.base_config,
+        get_snapshot=lambda: app.state.runtime_snapshot,
+        publish_snapshot=lambda snapshot: _publish_snapshot(app, snapshot),
+        quota=shared_quota,
+        cooldown=shared_cooldown,
+        breaker=shared_breaker,
+        http_client=app.state.http_client,
+        telemetry=app.state.telemetry_recorder,
+        audit_retention_days=initial_snapshot.config.audit_retention_days,
+    )
+    secret_store.set_decrypt_failure_hook(admin_service.record_decrypt_failure)
+    app.state.admin_service = admin_service
+
+    # Retention maintenance never blocks startup or request serving.
+    try:
+        await admin_service.prune_audit_events(correlation_id="startup")
+    except Exception as exc:
+        logger.warning(
+            "audit_retention_failed",
+            extra={
+                "event": "audit_retention_failed",
+                "error_category": type(exc).__name__,
+            },
+        )
+    retention_task = asyncio.create_task(_audit_retention_loop(admin_service))
+    app.state.audit_retention_task = retention_task
 
     # Restored **before** the listener accepts anything. A request dispatched
     # against an unrestored counter would spend capacity the router believes it
@@ -227,6 +323,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
+        active_retention: asyncio.Task[None] | None = getattr(
+            app.state, "audit_retention_task", None
+        )
+        if active_retention is not None:
+            active_retention.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await active_retention
         # Drain and stop the telemetry recorder before closing the DB engine.
         tele_recorder: TelemetryRecorder | None = getattr(app.state, "telemetry_recorder", None)
         if tele_recorder is not None:
@@ -246,17 +349,115 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         logger.info("shutdown_completed", extra={"event": "shutdown_completed"})
 
 
-async def _load_config() -> Config:
+async def _load_config(*, resolve_keys: bool = True) -> Config:
     """Load configuration. Exists to give every startup step one signature."""
-    return load_config()
+    return load_config(resolve_keys=resolve_keys)
+
+
+async def _load_key_ring() -> KeyRing:
+    """Load runtime master key ring from environment or mounted JSON file."""
+    return load_key_ring_from_env()
+
+
+async def _load_admin_credential() -> AdminCredential | None:
+    """Load the optional Admin API bearer credential (fail closed if malformed)."""
+    return load_admin_credential_from_env()
+
+
+async def _load_managed_configs(storage: StorageBackend) -> list[Any]:
+    return await storage.configs.list_all()
+
+
+async def _load_managed_keys(storage: StorageBackend) -> list[Any]:
+    return await storage.keys.list_metadata()
+
+
+async def _load_current_revision(storage: StorageBackend) -> int:
+    return await storage.configs.current_revision()
+
+
+def _publish_snapshot(app: FastAPI, snapshot: RuntimeSnapshot) -> None:
+    """Atomically replace the live snapshot reference and compatibility views."""
+    app.state.runtime_snapshot = snapshot
+    app.state.config = snapshot.config
+    app.state.dispatcher = snapshot.dispatcher
+
+
+async def _audit_retention_loop(service: AdminService) -> None:
+    """Periodic retention pruning; failures are logged and never block serving."""
+    while True:
+        await asyncio.sleep(86_400)
+        try:
+            await service.prune_audit_events(correlation_id="maintenance")
+        except Exception as exc:
+            logger.warning(
+                "audit_retention_failed",
+                extra={
+                    "event": "audit_retention_failed",
+                    "error_category": type(exc).__name__,
+                },
+            )
+
+
+async def _build_initial_snapshot(
+    *,
+    base_config: Config,
+    managed_records: list[Any],
+    managed_keys: list[Any],
+    revision: int,
+    secret_store: SecretStore,
+    quota_store: QuotaRepository,
+    http_client: httpx.AsyncClient,
+    telemetry: TelemetryRecorder | None,
+) -> RuntimeSnapshot:
+    effective, _providers = build_effective_config(base_config, managed_records)
+    quota = QuotaTracker(
+        dimensions_from_config(effective),
+        safety_margin=effective.quota.estimation_safety_margin,
+        output_token_assumption=effective.quota.output_token_assumption,
+    )
+    cooldown = CooldownManager(
+        durations=cooldown_durations_from_config(effective),
+        store=quota_store,
+        max_cooldown_seconds=effective.max_cooldown_seconds,
+    )
+    breaker = ContextBreaker(store=quota_store)
+    return build_candidate_snapshot(
+        revision=revision,
+        base_config=base_config,
+        managed_records=managed_records,
+        managed_keys=managed_keys,
+        secret_store=secret_store,
+        quota=quota,
+        cooldown=cooldown,
+        breaker=breaker,
+        http_client=http_client,
+        telemetry=telemetry,
+    )
+
+
+async def _resolve_startup_key_pools(
+    config: Config,
+    secret_store: SecretStore,
+) -> tuple[dict[tuple[str, str], dict[str, SecretStr]], dict[tuple[str, str], bool]]:
+    """Resolve model key pools, giving managed records precedence over environment."""
+    managed_records = await secret_store.list_key_metadata()
+    managed_overrides: dict[tuple[str, str], bool] = {
+        (rec.provider, rec.alias): rec.enabled for rec in managed_records
+    }
+    material = config.resolve_key_material(managed_pairs=managed_overrides.keys())
+    return material, managed_overrides
 
 
 def _build_dispatcher(
     config: Config,
     http_client: httpx.AsyncClient,
-    store: QuotaStateStore,
+    store: QuotaRepository,
     *,
     telemetry: TelemetryRecorder | None = None,
+    secret_store: SecretStore | None = None,
+    material: Mapping[tuple[str, str], Mapping[str, SecretStr]] | None = None,
+    managed_overrides: Mapping[tuple[str, str], bool] | None = None,
 ) -> Dispatcher:
     """Construct the dispatcher's whole object graph from configuration.
 
@@ -277,8 +478,13 @@ def _build_dispatcher(
     durations = {
         (entry.provider, entry.provider_id): entry.cooldown_seconds for entry in config.models
     }
+    resolved_material = material if material is not None else config.resolve_key_material()
     return Dispatcher(
-        key_manager=KeyManager(config.resolve_key_material()),
+        key_manager=KeyManager(
+            resolved_material,
+            secret_store=secret_store,
+            managed_overrides=managed_overrides,
+        ),
         quota=QuotaTracker(
             dimensions,
             safety_margin=config.quota.estimation_safety_margin,
@@ -298,7 +504,7 @@ def _build_dispatcher(
     )
 
 
-async def _restore_quota_state(store: QuotaStateStore, dispatcher: Dispatcher) -> RestoreReport:
+async def _restore_quota_state(store: QuotaRepository, dispatcher: Dispatcher) -> RestoreReport:
     """Restore every component's durable state before the listener serves.
 
     Each table is loaded and handed to the component that owns it; the store
@@ -387,6 +593,30 @@ async def _startup_step(error_category: str, step: Callable[[], Awaitable[Any]])
         raise
 
 
+async def _admin_auth_precheck(request: Request) -> Response | None:
+    """Authenticate ``/admin/v1/*`` before FastAPI parses or validates a body.
+
+    Route-level dependencies are still present as a second line of defense, but
+    FastAPI validates typed request bodies during dependency resolution; doing
+    authentication here guarantees an unauthenticated malformed request gets
+    ``401`` (or ``503`` when unconfigured) and never a validation response that
+    could reflect its payload.
+    """
+    path = request.url.path
+    if not (path == "/admin/v1" or path.startswith("/admin/v1/")):
+        return None
+    try:
+        await require_admin_auth(request)
+    except AdminBaseError as exc:
+        headers = {"WWW-Authenticate": "Bearer"} if exc.status_code == 401 else None
+        return JSONResponse(
+            status_code=exc.status_code,
+            content=_admin_envelope(request, exc.code, exc.message),
+            headers=headers,
+        )
+    return None
+
+
 async def request_context_middleware(
     request: Request,
     call_next: Callable[[Request], Awaitable[Response]],
@@ -406,11 +636,14 @@ async def request_context_middleware(
     """
     request_id = request.headers.get(REQUEST_ID_HEADER.lower()) or uuid.uuid4().hex
     request.app.state.request_id = request_id
+    reset_rejection_marker()
     started = time.perf_counter()
 
     with log_context(request_id=request_id):
         try:
-            response = await call_next(request)
+            response = await _admin_auth_precheck(request)
+            if response is None:
+                response = await call_next(request)
         except Exception as exc:
             with log_context(
                 model=getattr(request.state, "model", None),
@@ -439,6 +672,39 @@ async def request_context_middleware(
         return response
 
 
+async def _audit_central_rejection(request: Request, *, code: str) -> None:
+    """Best-effort rejected audit for admin failures raised outside the service.
+
+    Service-layer mutation paths record their own rejections; this covers body
+    validation, route parameter validation, and unexpected admin exceptions.
+    """
+    if not request.url.path.startswith("/admin/v1"):
+        return
+    if request.method not in ("POST", "PUT", "PATCH", "DELETE"):
+        return
+    service: AdminService | None = getattr(request.app.state, "admin_service", None)
+    if service is None:
+        return
+    correlation = getattr(request.app.state, "request_id", None)
+    if not isinstance(correlation, str) or not correlation:
+        correlation = "unknown"
+    if rejection_was_recorded(correlation):
+        return
+    try:
+        await service.record_rejected_request(
+            action=f"admin.{request.method.lower()}.request",
+            resource_type="admin_api",
+            resource_id=request.url.path,
+            correlation_id=correlation,
+            reason_code=code,
+        )
+    except Exception:
+        logger.warning(
+            "audit_rejection_failed",
+            extra={"event": "audit_rejection_failed", "error_category": "audit_append_failed"},
+        )
+
+
 def register_exception_handlers(app: FastAPI) -> None:
     """Install handlers so every error is an OpenAI-compatible JSON envelope."""
 
@@ -451,8 +717,25 @@ def register_exception_handlers(app: FastAPI) -> None:
         )
         return JSONResponse(status_code=status, content=exc.to_payload())
 
+    @app.exception_handler(AdminBaseError)
+    async def _admin_error(request: Request, exc: AdminBaseError) -> JSONResponse:
+        if exc.status_code in (400, 401, 404, 409, 422):
+            await _audit_central_rejection(request, code=exc.code)
+        headers = {"WWW-Authenticate": "Bearer"} if exc.status_code == 401 else None
+        return JSONResponse(
+            status_code=exc.status_code,
+            content=_admin_envelope(request, exc.code, exc.message),
+            headers=headers,
+        )
+
     @app.exception_handler(RequestValidationError)
-    async def _validation_error(_: Request, exc: RequestValidationError) -> JSONResponse:
+    async def _validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:
+        if request.url.path.startswith("/admin/v1"):
+            await _audit_central_rejection(request, code="validation_error")
+            return JSONResponse(
+                status_code=422,
+                content=_admin_envelope(request, "validation_error", "Request validation failed."),
+            )
         return JSONResponse(
             status_code=400,
             content=_envelope(
@@ -461,18 +744,35 @@ def register_exception_handlers(app: FastAPI) -> None:
         )
 
     @app.exception_handler(StarletteHTTPException)
-    async def _http_error(_: Request, exc: StarletteHTTPException) -> JSONResponse:
+    async def _http_error(request: Request, exc: StarletteHTTPException) -> JSONResponse:
+        if request.url.path.startswith("/admin/v1"):
+            code = (
+                "not_found"
+                if exc.status_code == 404
+                else ("method_not_allowed" if exc.status_code == 405 else "http_error")
+            )
+            await _audit_central_rejection(request, code=code)
+            return JSONResponse(
+                status_code=exc.status_code,
+                content=_admin_envelope(request, code, str(exc.detail)),
+            )
         return JSONResponse(
             status_code=exc.status_code,
             content=_envelope(str(exc.detail), "invalid_request_error", "http_error"),
         )
 
     @app.exception_handler(Exception)
-    async def _unhandled(_: Request, exc: Exception) -> JSONResponse:
+    async def _unhandled(request: Request, exc: Exception) -> JSONResponse:
         logger.exception(
             "unhandled_error",
             extra={"event": "unhandled_error", "error_category": type(exc).__name__},
         )
+        if request.url.path.startswith("/admin/v1"):
+            await _audit_central_rejection(request, code="internal_error")
+            return JSONResponse(
+                status_code=500,
+                content=_admin_envelope(request, "internal_error", "Internal server error."),
+            )
         return JSONResponse(
             status_code=500,
             content=_envelope("Internal server error.", "api_error", "internal_error"),
@@ -501,12 +801,21 @@ def _envelope(message: str, error_type: str, code: str) -> dict[str, Any]:
     return {"error": {"message": message, "type": error_type, "param": None, "code": code}}
 
 
+def _admin_envelope(request: Request, code: str, message: str) -> dict[str, Any]:
+    """Build the Admin API error envelope; never echoes request input."""
+    request_id = getattr(request.app.state, "request_id", None)
+    if not isinstance(request_id, str) or not request_id:
+        request_id = request.headers.get(REQUEST_ID_HEADER.lower()) or uuid.uuid4().hex
+    return {"error": {"code": code, "message": message, "request_id": request_id}}
+
+
 def create_app() -> FastAPI:
     """Build the ASGI application."""
     app = FastAPI(title="Free LLM Router", lifespan=lifespan)
     app.middleware("http")(request_context_middleware)
     register_exception_handlers(app)
     app.include_router(health_router)
+    app.include_router(admin_router)
     app.include_router(models_router)
     app.include_router(router)
     return app

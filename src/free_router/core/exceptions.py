@@ -13,6 +13,7 @@ OpenAI error envelope requires, so a handler never has to guess them.
 from __future__ import annotations
 
 __all__ = [
+    "CredentialUnavailableError",
     "NoAvailableCapacityError",
     "ProviderAuthError",
     "ProviderBaseError",
@@ -182,6 +183,13 @@ class NoAvailableCapacityError(ProviderBaseError):
 
     error_type = "rate_limit_error"
     code = "no_available_capacity"
+
+
+class CredentialUnavailableError(ProviderBaseError):
+    """A managed credential is disabled, missing, or failed decryption; maps to HTTP 503."""
+
+    error_type = "api_error"
+    code = "credential_unavailable"
 
 
 class PersistenceUnavailableError(ProviderBaseError):

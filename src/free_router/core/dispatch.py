@@ -50,6 +50,7 @@ from typing import TYPE_CHECKING, Any
 import httpx
 
 from free_router.core.exceptions import (
+    CredentialUnavailableError,
     NoAvailableCapacityError,
     PersistenceUnavailableError,
     ProviderAuthError,
@@ -62,7 +63,12 @@ from free_router.core.exceptions import (
     RouterBaseError,
 )
 from free_router.core.normalization import NormalizedRequest, NormalizedResponse
-from free_router.keys.manager import KeyManager
+from free_router.keys.errors import (
+    KeyCryptoError,
+    ManagedKeyDisabledError,
+    ManagedKeyNotFoundError,
+)
+from free_router.keys.manager import KeyManager, KeyRef, KeySelection
 from free_router.providers.base import build_adapter
 from free_router.quota.breaker import ContextBreaker
 from free_router.quota.cooldown import CooldownManager
@@ -311,19 +317,9 @@ class Dispatcher:
                 if loop.time() >= deadline:
                     break
 
-                selection = await self._keys.select(provider, model_id)
-                if selection.key is None:
-                    # Every credential is suspended. If a provider error started
-                    # this, that error is the honest answer -- an upstream that
-                    # rejected every credential we hold is an auth problem, not a
-                    # capacity problem, and 503 would misattribute it.
-                    if last_error is not None:
-                        raise last_error
-                    raise NoAvailableCapacityError(
-                        f"No eligible credential is available for model '{model_id}'."
-                    )
-
-                key = selection.key
+                selection, key = await self.select_and_resolve_key(
+                    provider, model_id, last_error=last_error
+                )
                 aliases.append(key.alias)
                 reservation = await self._quota.reserve(provider, model_id, estimated)
                 if reservation is None:
@@ -517,6 +513,47 @@ class Dispatcher:
                     decision=decision,
                 )
             raise
+
+    async def select_and_resolve_key(
+        self,
+        provider: str,
+        model_id: str,
+        *,
+        last_error: RouterBaseError | None,
+        stream: bool = False,
+    ) -> tuple[KeySelection, KeyRef]:
+        """Select an eligible slot and decrypt/resolve it on demand for dispatch."""
+        local_error: RouterBaseError | None = last_error
+        max_slots = max(self._keys.pool_size(provider, model_id), 1)
+        for _ in range(max_slots):
+            selection = await self._keys.select(provider, model_id)
+            if selection.key is None:
+                if local_error is not None:
+                    raise local_error
+                raise NoAvailableCapacityError(
+                    f"No eligible credential is available for model '{model_id}'."
+                )
+            try:
+                resolved = await self._keys.resolve_key(selection.key)
+                return selection, resolved
+            except (ManagedKeyDisabledError, KeyCryptoError, ManagedKeyNotFoundError) as exc:
+                await self._keys.suspend(provider, model_id, selection.key.alias)
+                local_error = CredentialUnavailableError(
+                    f"Credential '{selection.key.alias}' for provider '{provider}' is unavailable."
+                )
+                extra: dict[str, object] = {
+                    "event": "credential_unavailable",
+                    "key_alias": selection.key.alias,
+                    "error_category": type(exc).__name__,
+                }
+                if stream:
+                    extra["stream"] = True
+                logger.warning("credential_unavailable", extra=extra)
+        if local_error is not None:
+            raise local_error
+        raise NoAvailableCapacityError(
+            f"No eligible credential is available for model '{model_id}'."
+        )
 
     def _check_capacity(self, provider: str, model_id: str, estimated_tokens: int) -> None:
         """Refuse to dispatch when no capacity is available.

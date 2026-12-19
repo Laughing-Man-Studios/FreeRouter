@@ -7,6 +7,7 @@ environment variables cleared, so a developer's real ``.env`` or
 
 import json
 import logging
+import os
 from collections.abc import Callable, Iterator
 from io import StringIO
 from pathlib import Path
@@ -27,12 +28,19 @@ MANAGED_ENV_VARS = (
     "ROUTER_CONFIG_PATH",
     "ROUTER_DB_PATH",
     "ROUTER_DEBUG_PAYLOAD_LOG",
+    "ROUTER_ADMIN_TOKEN",
+    "ROUTER_ADMIN_TOKEN_FILE",
+    "ROUTER_AUDIT_RETENTION_DAYS",
+    "ROUTER_KEY_RING_ACTIVE",
+    "ROUTER_KEY_RING_FILE",
 )
 """Environment variables that must not leak into a test.
 
 Covers every ``<PROVIDER>_KEY_<ALIAS>`` slot the shipped configuration can name,
 so a developer shell with real credentials cannot influence a result."""
-"""Environment variables that must not leak into a test."""
+
+ROUTER_KEY_RING_PREFIX = "ROUTER_KEY_RING_"
+"""Prefix for runtime key-ring variables; every ``ROUTER_KEY_RING_*`` is cleared."""
 
 
 def capabilities_yaml(
@@ -126,8 +134,9 @@ MINIMAL_CONFIG = (
 @pytest.fixture
 def workdir(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     """An empty working directory, with configuration variables cleared."""
-    for name in MANAGED_ENV_VARS:
-        monkeypatch.delenv(name, raising=False)
+    for name in list(os.environ):
+        if name in MANAGED_ENV_VARS or name.startswith(ROUTER_KEY_RING_PREFIX):
+            monkeypatch.delenv(name, raising=False)
     path = tmp_path / "work"
     path.mkdir()
     monkeypatch.chdir(path)

@@ -311,6 +311,61 @@ class QuotaTracker:
         """The configured dimensions for a model, empty when none are declared."""
         return tuple(window.dimension for window in self._windows_for(provider, model_id))
 
+    async def reconfigure(
+        self,
+        dimensions_by_model: Mapping[tuple[str, str], Sequence[QuotaDimension]],
+        *,
+        safety_margin: float,
+        output_token_assumption: int,
+    ) -> None:
+        """Update quota policy and dimensions while preserving live usage entries."""
+        if safety_margin <= 1.0:
+            raise ValueError(f"safety_margin must exceed 1.0, got {safety_margin}.")
+        async with self._lock:
+            self._safety_margin = Decimal(str(safety_margin))
+            self._output_token_assumption = max(0, output_token_assumption)
+            new_dims: dict[tuple[str, str], list[_Window]] = {}
+            for key, dimensions in dimensions_by_model.items():
+                existing_windows = self._dimensions.get(key, [])
+                existing_by_sig = {
+                    (w.dimension.resource, w.dimension.window_seconds, w.dimension.reset): w
+                    for w in existing_windows
+                }
+                updated: list[_Window] = []
+                for dim in dimensions:
+                    sig = (dim.resource, dim.window_seconds, dim.reset)
+                    prev = existing_by_sig.get(sig)
+                    if prev is not None:
+                        prev.dimension = dim
+                        updated.append(prev)
+                    else:
+                        updated.append(_Window(dim))
+                new_dims[key] = updated
+            self._dimensions = new_dims
+
+    def snapshot_usage(self) -> dict[tuple[str, str], list[dict[str, Any]]]:
+        """Return read-only live usage per configured model and dimension."""
+        now = self._clock()
+        result: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for key, windows in self._dimensions.items():
+            items: list[dict[str, Any]] = []
+            for window in windows:
+                used = window.used(now)
+                dim = window.dimension
+                items.append(
+                    {
+                        "resource": dim.resource.value,
+                        "limit": dim.limit,
+                        "window_seconds": dim.window_seconds,
+                        "reset": dim.reset.value,
+                        "provenance": dim.provenance.value,
+                        "used": round(used, 4),
+                        "remaining": max(0.0, round(dim.limit - used, 4)),
+                    }
+                )
+            result[key] = items
+        return result
+
     def available(self, provider: str, model_id: str) -> bool:
         """True when the model plausibly has room for another request.
 

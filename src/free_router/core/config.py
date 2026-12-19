@@ -19,13 +19,14 @@ import contextvars
 import logging
 import os
 import re
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from pathlib import Path
 from typing import Any, Literal
 
 import yaml
 from dotenv import dotenv_values
 from pydantic import (
+    AliasChoices,
     BaseModel,
     ConfigDict,
     Field,
@@ -604,6 +605,12 @@ class Config(BaseSettings):
     configuration.
     """
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
+    audit_retention_days: int = Field(
+        default=90,
+        ge=1,
+        validation_alias=AliasChoices("audit_retention_days", "ROUTER_AUDIT_RETENTION_DAYS"),
+    )
+    """Retention window for append-only Admin audit records, in days."""
 
     def model_by_id(self, model_id: str) -> ModelConfig | None:
         """Look up a model configuration by its external identifier.
@@ -667,7 +674,11 @@ class Config(BaseSettings):
             (entry.provider, entry.provider_id): list(entry.key_aliases) for entry in self.models
         }
 
-    def resolve_key_material(self) -> dict[tuple[str, str], dict[str, SecretStr]]:
+    def resolve_key_material(
+        self,
+        *,
+        managed_pairs: Collection[tuple[str, str]] | None = None,
+    ) -> dict[tuple[str, str], dict[str, SecretStr]]:
         """Resolve every declared alias to its key material from the environment.
 
         Called at startup so a missing credential aborts the process rather than
@@ -685,15 +696,23 @@ class Config(BaseSettings):
         shell would silently join the pool, and CONSTITUTION §6.1's cap would be
         unenforceable against the environment it is meant to constrain.
 
+        Args:
+            managed_pairs: ``(provider, alias)`` pairs backed by a managed
+                database record. These may omit their environment variable; an
+                empty placeholder is returned for them, and any environment
+                material that does exist is still returned so that deleting the
+                managed record can restore the environment bootstrap key.
+
         Returns:
             Key material keyed by ``(provider, provider_id)`` then alias.
 
         Raises:
             ConfigError: If a declared alias has no corresponding environment
-                variable. The message names the **alias and variable only** —
-                never a value, which does not exist yet, and never the value of
-                any other credential.
+                variable and is not managed. The message names the **alias and
+                variable only** — never a value, which does not exist yet, and
+                never the value of any other credential.
         """
+        managed = set(managed_pairs or ())
         dotenv_values = _read_dotenv_values()
         resolved: dict[tuple[str, str], dict[str, SecretStr]] = {}
         for entry in self.models:
@@ -702,6 +721,9 @@ class Config(BaseSettings):
                 variable = key_env_var(entry.provider, alias)
                 material = os.environ.get(variable) or dotenv_values.get(variable)
                 if not material:
+                    if (entry.provider, alias) in managed:
+                        slots[alias] = SecretStr("")
+                        continue
                     raise ConfigError(
                         f"Model '{entry.id}' declares key alias '{alias}', but no "
                         f"environment variable {variable} is set. Set it to the key "

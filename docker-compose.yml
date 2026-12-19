@@ -14,9 +14,9 @@ services:
     restart: unless-stopped
 
     ports:
-      # Bound to loopback only. The MVP is single-user and has no
-      # authentication layer (CONSTITUTION 3.4), so exposing this on all
-      # interfaces would publish an unauthenticated proxy to the network.
+      # Bound to loopback by default (spec 007 Deployment). The Admin API is
+      # authenticated, but the request plane is still a single-user proxy;
+      # publish a private interface explicitly only when that is intended.
       - "127.0.0.1:8000:8000"
 
     environment:
@@ -33,11 +33,25 @@ services:
       # missing key is reported before a container starts rather than as a
       # crash-loop afterwards.
       # Derived from the provider and alias per ADR-0003; not configurable here.
-      GOOGLE_KEY_PRIMARY: ${GOOGLE_KEY_PRIMARY:?GOOGLE_KEY_PRIMARY must be exported or set in .env}
+      - GOOGLE_KEY_PRIMARY=${GOOGLE_KEY_PRIMARY:?GOOGLE_KEY_PRIMARY must be exported or set in .env}
       # Required whenever config.yaml declares a Mistral model. Startup resolves a
       # credential for every declared slot and aborts if one is missing, so this
       # must be passed through for a two-provider deployment to start at all.
-      MISTRAL_KEY_PRIMARY: ${MISTRAL_KEY_PRIMARY:-}
+      - MISTRAL_KEY_PRIMARY=${MISTRAL_KEY_PRIMARY:-}
+      # Admin API bearer credential. Both variables are passed through only
+      # when present in the environment, so an unconfigured deployment starts
+      # normally: /health and the request plane work, every /admin/v1/* route
+      # returns 503 admin_unconfigured. Set exactly one source. A token file is
+      # the recommended form for a container; see ./secrets below.
+      - ROUTER_ADMIN_TOKEN
+      - ROUTER_ADMIN_TOKEN_FILE
+      # Provider-key master key ring. The file form is recommended for
+      # Compose; the path is inside the container and ./secrets is mounted at
+      # /run/secrets read-only. The file and environment forms are mutually
+      # exclusive. Passed through only when present in the environment.
+      - ROUTER_KEY_RING_FILE
+      # Audit retention window. Defaults to 90 when the variable is omitted.
+      - ROUTER_AUDIT_RETENTION_DAYS=${ROUTER_AUDIT_RETENTION_DAYS:-90}
       # Opt-in debug payload logging (T038). Unset disables it, and the
       # operational log stream is then byte-for-byte what it was before.
       #
@@ -46,8 +60,8 @@ services:
       # would merge them into the operational stream and defeat the isolation that
       # makes this feature safe. /data is the named volume, so the file survives a
       # restart and can be read back with `docker compose exec`.
-      ROUTER_DEBUG_PAYLOAD_LOG: ${ROUTER_DEBUG_PAYLOAD_LOG:-}
-      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      - ROUTER_DEBUG_PAYLOAD_LOG=${ROUTER_DEBUG_PAYLOAD_LOG:-}
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
 
     volumes:
       # A named volume rather than a host bind mount. The container runs as
@@ -55,6 +69,10 @@ services:
       # non-root container cannot write to it unless the host directory happens
       # to match. A named volume is created by the image with correct ownership.
       - router-data:/data
+      # Runtime secrets: the Admin API token file and the key-ring JSON file.
+      # The directory is read-only and never baked into the image. See
+      # docs/M6_DEPLOYMENT_AND_RECOVERY.md for the file formats.
+      - ./secrets:/run/secrets:ro
 
     healthcheck:
       # Duplicated from the Dockerfile so `docker compose ps` reflects health
@@ -77,3 +95,6 @@ services:
 
 volumes:
   router-data:
+    # A stable name keeps backup and restore commands unambiguous. The volume
+    # still belongs to this Compose project; it is not shared with another one.
+    name: free-router-data

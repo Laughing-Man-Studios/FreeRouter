@@ -32,6 +32,33 @@ PROVIDER = "google"
 MODEL = "gemini-3.5-flash-lite"
 
 
+class _ForbiddenSecretStore:
+    """Fails the test if an environment-backed slot ever touches storage."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def resolve_plaintext(self, provider: str, alias: str) -> SecretStr:
+        self.calls += 1
+        raise AssertionError(f"secret store queried for env slot {provider}/{alias}")
+
+
+async def test_resolve_env_slot_never_queries_secret_store() -> None:
+    store = _ForbiddenSecretStore()
+    manager = KeyManager(
+        {(PROVIDER, MODEL): {"primary": SecretStr("env-secret")}},
+        clock=FakeClock(),
+        secret_store=store,  # type: ignore[arg-type]
+    )
+
+    selection = await manager.select(PROVIDER, MODEL)
+    assert selection.key is not None
+    resolved = await manager.resolve_key(selection.key)
+
+    assert resolved.secret.get_secret_value() == "env-secret"
+    assert store.calls == 0
+
+
 class FakeClock:
     def __init__(self, start: float = 1000.0) -> None:
         self.now = start

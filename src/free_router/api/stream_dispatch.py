@@ -157,15 +157,9 @@ async def start_stream(
             if loop.time() >= deadline:
                 break
 
-            selection = await dispatcher.key_manager.select(provider, model_id)
-            if selection.key is None:
-                if last_error is not None:
-                    raise last_error
-                raise NoAvailableCapacityError(
-                    f"No eligible credential is available for model '{model_id}'."
-                )
-
-            key = selection.key
+            selection, key = await dispatcher.select_and_resolve_key(
+                provider, model_id, last_error=last_error, stream=True
+            )
             aliases.append(key.alias)
             reservation = await dispatcher.quota.reserve(provider, model_id, estimate)
             if reservation is None:
