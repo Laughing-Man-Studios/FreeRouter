@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import hmac
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
@@ -13,6 +13,7 @@ from pydantic import SecretStr
 from free_router.core.config import KEY_ALIAS_PATTERN
 from free_router.keys.crypto import decrypt_provider_key, encrypt_provider_key
 from free_router.keys.errors import (
+    KeyCryptoError,
     KeyRingConfigError,
     KeyRotationError,
     KeyVersionInUseError,
@@ -61,9 +62,23 @@ class SecretStore:
     externally reachable mutations and their audit events in one unit of work.
     """
 
-    def __init__(self, storage: StorageBackend, key_ring: KeyRing) -> None:
+    def __init__(
+        self,
+        storage: StorageBackend,
+        key_ring: KeyRing,
+        *,
+        on_decrypt_failure: Callable[[str, str, str, str], Awaitable[None]] | None = None,
+    ) -> None:
         self._storage = storage
         self._key_ring = key_ring
+        self._on_decrypt_failure = on_decrypt_failure
+
+    def set_decrypt_failure_hook(
+        self,
+        hook: Callable[[str, str, str, str], Awaitable[None]] | None,
+    ) -> None:
+        """Register an optional callback invoked on envelope decryption failures."""
+        self._on_decrypt_failure = hook
 
     @property
     def key_ring(self) -> KeyRing:
@@ -140,6 +155,7 @@ class SecretStore:
         alias: str,
         plaintext_key: str,
         *,
+        enabled: bool | None = None,
         expected_revision: int,
         now: datetime | None = None,
         uow: StorageUnitOfWork | None = None,
@@ -161,6 +177,7 @@ class SecretStore:
                 key_version_id=envelope.key_version_id,
                 nonce=envelope.nonce,
                 ciphertext=envelope.ciphertext,
+                enabled=enabled,
                 expected_revision=expected_revision,
                 now=now,
             )
@@ -227,7 +244,17 @@ class SecretStore:
             raise ManagedKeyNotFoundError(provider, alias)
         if not envelope.enabled:
             raise ManagedKeyDisabledError(provider, alias)
-        return decrypt_provider_key(key_ring=self._key_ring, envelope=envelope)
+        try:
+            return decrypt_provider_key(key_ring=self._key_ring, envelope=envelope)
+        except KeyCryptoError:
+            if self._on_decrypt_failure is not None:
+                try:
+                    await self._on_decrypt_failure(
+                        provider, alias, envelope.key_version_id, "key_crypto_error"
+                    )
+                except Exception:
+                    pass
+            raise
 
     async def rotate_key_version(
         self,

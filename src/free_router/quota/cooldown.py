@@ -147,6 +147,26 @@ class CooldownManager:
         """The configured wait for a model, or the default."""
         return self._durations.get((provider, model_id), self._default_duration)
 
+    def update_policy(
+        self,
+        durations: Mapping[tuple[str, str], float],
+        *,
+        max_cooldown_seconds: float,
+    ) -> None:
+        """Update configured cooldown durations and cap without dropping active records."""
+        self._durations = dict(durations)
+        self._max_cooldown_seconds = max_cooldown_seconds
+
+    def active_records(self) -> list[CooldownRecord]:
+        """Return all non-expired active cooldown records."""
+        keys = list(self._records.keys())
+        active: list[CooldownRecord] = []
+        for provider, model_id in keys:
+            rec = self._active(provider, model_id)
+            if rec is not None:
+                active.append(rec)
+        return active
+
     async def enter(
         self,
         provider: str,

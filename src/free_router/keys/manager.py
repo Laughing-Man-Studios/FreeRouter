@@ -514,3 +514,23 @@ class KeyManager:
             pool = self._pools.get((provider, model_id))
             if pool is not None:
                 pool.suspended.discard(alias)
+
+    def snapshot_lru_state(self) -> tuple[int, dict[tuple[str, str], dict[str, int]]]:
+        """Copy current LRU ordinals and sequence counter for snapshot carry-over."""
+        return self._sequence, {key: dict(pool.last_used) for key, pool in self._pools.items()}
+
+    def restore_lru_state(
+        self,
+        sequence: int,
+        ordinals: Mapping[tuple[str, str], Mapping[str, int]],
+    ) -> None:
+        """Seed LRU ordinals from a prior snapshot's ``KeyManager``."""
+        self._sequence = max(self._sequence, sequence)
+        for pool_key, alias_map in ordinals.items():
+            pool = self._pools.get(pool_key)
+            if pool is None:
+                continue
+            valid_aliases = {slot.alias for slot in pool.keys}
+            for alias, ordinal in alias_map.items():
+                if alias in valid_aliases:
+                    pool.last_used[alias] = ordinal

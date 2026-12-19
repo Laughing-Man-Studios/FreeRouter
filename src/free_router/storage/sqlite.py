@@ -284,6 +284,50 @@ class SqliteManagedConfigRepository:
 
         return int(await self._run_write(_op, "delete_managed_config"))
 
+    async def upsert_many(
+        self,
+        *,
+        records: Sequence[tuple[str, str, Mapping[str, Any]]],
+        expected_revision: int,
+        now: datetime | None = None,
+    ) -> list[ManagedConfigRecord]:
+        ts_dt = _utc_now(now)
+        ts = ts_dt.isoformat()
+        prepared = [(rtype, rkey, dict(value)) for rtype, rkey, value in records]
+
+        async def _op(conn: AsyncConnection) -> list[ManagedConfigRecord]:
+            new_rev = await _advance_revision_on(conn, expected_revision=expected_revision, ts=ts)
+            results: list[ManagedConfigRecord] = []
+            for resource_type, resource_key, payload in prepared:
+                stmt = sqlite_insert(managed_configs_table).values(
+                    resource_type=resource_type,
+                    resource_key=resource_key,
+                    value=payload,
+                    revision=new_rev,
+                    created_at=ts,
+                    updated_at=ts,
+                )
+                stmt = stmt.on_conflict_do_update(
+                    index_elements=["resource_type", "resource_key"],
+                    set_={
+                        "value": payload,
+                        "revision": new_rev,
+                        "updated_at": ts,
+                    },
+                )
+                await conn.execute(stmt)
+                res = await conn.execute(
+                    sa.select(managed_configs_table).where(
+                        managed_configs_table.c.resource_type == resource_type,
+                        managed_configs_table.c.resource_key == resource_key,
+                    )
+                )
+                results.append(_to_managed_config_record(res.mappings().one()))
+            return results
+
+        result: list[ManagedConfigRecord] = await self._run_write(_op, "upsert_managed_configs")
+        return result
+
 
 def _to_managed_config_record(row: sa.RowMapping) -> ManagedConfigRecord:
     return ManagedConfigRecord(
@@ -456,6 +500,7 @@ class SqliteProviderKeyRepository:
         key_version_id: str,
         nonce: bytes,
         ciphertext: bytes,
+        enabled: bool | None = None,
         expected_revision: int,
         now: datetime | None = None,
     ) -> ProviderKeyMetadata:
@@ -464,20 +509,23 @@ class SqliteProviderKeyRepository:
 
         async def _op(conn: AsyncConnection) -> ProviderKeyMetadata:
             new_rev = await _advance_revision_on(conn, expected_revision=expected_revision, ts=ts)
+            values: dict[str, Any] = {
+                "schema_version": schema_version,
+                "key_version_id": key_version_id,
+                "nonce": nonce,
+                "ciphertext": ciphertext,
+                "revision": new_rev,
+                "updated_at": ts,
+            }
+            if enabled is not None:
+                values["enabled"] = enabled
             res = await conn.execute(
                 provider_key_envelopes_table.update()
                 .where(
                     provider_key_envelopes_table.c.provider == provider,
                     provider_key_envelopes_table.c.alias == alias,
                 )
-                .values(
-                    schema_version=schema_version,
-                    key_version_id=key_version_id,
-                    nonce=nonce,
-                    ciphertext=ciphertext,
-                    revision=new_rev,
-                    updated_at=ts,
-                )
+                .values(**values)
                 .returning(*_KEY_METADATA_COLUMNS)
             )
             row = res.mappings().one_or_none()

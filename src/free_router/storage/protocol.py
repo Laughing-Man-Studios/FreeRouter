@@ -86,6 +86,16 @@ class ManagedConfigRepository(Protocol):
         """Atomically check/bump revision and delete a managed config record."""
         ...
 
+    async def upsert_many(
+        self,
+        *,
+        records: Sequence[tuple[str, str, Mapping[str, Any]]],
+        expected_revision: int,
+        now: datetime | None = None,
+    ) -> list[ManagedConfigRecord]:
+        """Atomically check/bump the revision once and upsert several config records."""
+        ...
+
 
 @runtime_checkable
 class ProviderKeyRepository(Protocol):
@@ -143,6 +153,7 @@ class ProviderKeyRepository(Protocol):
         key_version_id: str,
         nonce: bytes,
         ciphertext: bytes,
+        enabled: bool | None = None,
         expected_revision: int,
         now: datetime | None = None,
     ) -> ProviderKeyMetadata:
