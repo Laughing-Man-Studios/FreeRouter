@@ -10,8 +10,10 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 
-# Secrets: only .env.example is tracked
+# Secrets: only .env.example and the empty secrets directory are tracked
 .env
+secrets/*
+!secrets/.gitkeep
 
 # Local SQLite state
 data/
