@@ -152,6 +152,20 @@ class ContextBreaker:
         """The configured degraded duration for a model, or the default."""
         return self._durations.get((provider, model_id), self._default_duration)
 
+    def update_durations(self, durations: Mapping[tuple[str, str], float]) -> None:
+        """Update configured breaker durations without dropping active records."""
+        self._durations = dict(durations)
+
+    def active_records(self) -> list[ContextBreakerRecord]:
+        """Return all non-expired active breaker records."""
+        keys = list(self._records.keys())
+        active: list[ContextBreakerRecord] = []
+        for provider, model_id in keys:
+            rec = self._active(provider, model_id)
+            if rec is not None:
+                active.append(rec)
+        return active
+
     async def record_failure(
         self,
         provider: str,

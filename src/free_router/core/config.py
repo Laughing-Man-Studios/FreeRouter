@@ -26,6 +26,7 @@ from typing import Any, Literal
 import yaml
 from dotenv import dotenv_values
 from pydantic import (
+    AliasChoices,
     BaseModel,
     ConfigDict,
     Field,
@@ -604,6 +605,12 @@ class Config(BaseSettings):
     configuration.
     """
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
+    audit_retention_days: int = Field(
+        default=90,
+        ge=1,
+        validation_alias=AliasChoices("audit_retention_days", "ROUTER_AUDIT_RETENTION_DAYS"),
+    )
+    """Retention window for append-only Admin audit records, in days."""
 
     def model_by_id(self, model_id: str) -> ModelConfig | None:
         """Look up a model configuration by its external identifier.

@@ -23,7 +23,12 @@ from free_router.core.capabilities import CapacityProbe, detect_requirements
 from free_router.core.config import Config, ModelConfig
 from free_router.core.debug_logging import debug_payload
 from free_router.core.dispatch import Dispatcher
-from free_router.core.exceptions import RouterBaseError, UnsupportedModelError, ValidationError
+from free_router.core.exceptions import (
+    NoAvailableCapacityError,
+    RouterBaseError,
+    UnsupportedModelError,
+    ValidationError,
+)
 from free_router.core.logging import log_context
 from free_router.core.normalization import (
     NormalizedRequest,
@@ -32,12 +37,14 @@ from free_router.core.normalization import (
     to_openai_completion,
 )
 from free_router.core.routing import resolve_request
+from free_router.core.snapshot import RuntimeSnapshot
 from free_router.core.telemetry import TelemetryRecorder
 
 __all__ = [
     "chat_completions",
     "get_config",
     "get_dispatcher",
+    "get_runtime_snapshot",
     "get_telemetry_recorder",
     "resolve_model",
     "router",
@@ -62,6 +69,23 @@ def get_dispatcher(request: Request) -> Dispatcher:
     if a request constructed its own, defeating the whole quota reservation cycle.
     """
     return cast("Dispatcher", request.app.state.dispatcher)
+
+
+def get_runtime_snapshot(request: Request) -> RuntimeSnapshot:
+    """Return the immutable runtime snapshot active when the request entered."""
+    snapshot = getattr(request.app.state, "runtime_snapshot", None)
+    if isinstance(snapshot, RuntimeSnapshot):
+        return snapshot
+    config = cast("Config", request.app.state.config)
+    dispatcher = cast("Dispatcher", request.app.state.dispatcher)
+    return RuntimeSnapshot(
+        revision=0,
+        config=config,
+        providers={},
+        managed_keys={},
+        dispatcher=dispatcher,
+        published_at=datetime.now(UTC),
+    )
 
 
 def get_telemetry_recorder(request: Request) -> TelemetryRecorder | None:
@@ -100,11 +124,14 @@ def resolve_model(config: Config, model: str) -> tuple[str, str]:
     )
 
 
-def _capacity_probe(dispatcher: Dispatcher) -> CapacityProbe:
+def _capacity_probe(
+    dispatcher: Dispatcher,
+    snapshot: RuntimeSnapshot | None = None,
+) -> CapacityProbe:
     """Adapt the dispatcher's capacity gate into a selection probe.
 
-    Substitution and auto-routing must respect the same quota, cooldown and
-    breaker rules as dispatch (spec §3 step 2). Reusing
+    Substitution and auto-routing must respect the same quota, cooldown,
+    provider-enabled and breaker rules as dispatch (spec §3 step 2). Reusing
     ``Dispatcher._check_capacity`` keeps one implementation of those rules: a
     candidate that would be refused at dispatch is skipped during selection
     instead, and the error it would have raised is preserved for the case where
@@ -119,6 +146,10 @@ def _capacity_probe(dispatcher: Dispatcher) -> CapacityProbe:
     """
 
     def probe(model: ModelConfig, estimated_tokens: int) -> RouterBaseError | None:
+        if snapshot is not None and not snapshot.is_provider_enabled(model.provider):
+            return NoAvailableCapacityError(
+                f"Provider '{model.provider}' is disabled by administrative policy."
+            )
         try:
             # One capacity gate, not two: the dispatcher's rules are the only ones.
             dispatcher._check_capacity(model.provider, model.provider_id, estimated_tokens)
@@ -160,6 +191,9 @@ async def chat_completions(
         ProviderRateLimitError: If the provider rate limited the request.
         RetriesExhaustedError: If attempts were made and all of them failed.
     """
+    snapshot = get_runtime_snapshot(request)
+    config = snapshot.config
+    dispatcher = snapshot.dispatcher
     payload: Any = await _read_json_object(request)
     requirements = detect_requirements(payload, assumed_output=config.quota.output_token_assumption)
     normalized = normalize_chat_completion_request(payload)
@@ -169,9 +203,13 @@ async def chat_completions(
         config,
         requirements,
         normalized.model,
-        capacity_probe=_capacity_probe(dispatcher),
+        capacity_probe=_capacity_probe(dispatcher, snapshot),
         estimate_lookup=estimate_lookup,
     )
+    if not snapshot.is_provider_enabled(target.model.provider):
+        raise NoAvailableCapacityError(
+            f"Provider '{target.model.provider}' is disabled by administrative policy."
+        )
     decision_dict: dict[str, Any] | None = None
     if target.selection == "auto":
         assert routing_decision is not None

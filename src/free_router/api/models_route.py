@@ -27,10 +27,10 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Request
 from pydantic import BaseModel, Field
 
-from free_router.api.routes import get_config, get_dispatcher
+from free_router.api.routes import get_runtime_snapshot
 from free_router.core.config import Config, ModelConfig
 from free_router.core.dispatch import Dispatcher
 from free_router.core.routing import FREE_MODEL_ID
@@ -78,7 +78,13 @@ class ModelList(BaseModel):
     data: list[ModelObject]
 
 
-def _model_object(entry: ModelConfig, config: Config, dispatcher: Dispatcher) -> ModelObject:
+def _model_object(
+    entry: ModelConfig,
+    config: Config,
+    dispatcher: Dispatcher,
+    *,
+    provider_enabled: bool = True,
+) -> ModelObject:
     """Project one configured model into its response shape."""
     return ModelObject(
         id=entry.id,
@@ -86,15 +92,13 @@ def _model_object(entry: ModelConfig, config: Config, dispatcher: Dispatcher) ->
         owned_by=config.owned_by,
         # Keyed on the provider-native id: cooldowns are recorded against the
         # identifier the provider uses, not the external ``provider/...`` one.
-        available=not dispatcher.cooldown.is_cooling(entry.provider, entry.provider_id),
+        available=provider_enabled
+        and not dispatcher.cooldown.is_cooling(entry.provider, entry.provider_id),
     )
 
 
 @router.get("/models")
-async def list_models(
-    config: Config = Depends(get_config),
-    dispatcher: Dispatcher = Depends(get_dispatcher),
-) -> ModelList:
+async def list_models(request: Request) -> ModelList:
     """List every configured model, whether or not it is currently usable.
 
     ``free`` is appended when a routing policy is configured (R8). Its
@@ -102,14 +106,28 @@ async def list_models(
     priors -- because a model list carries no request shape to size against
     capacity.
     """
-    data = [_model_object(entry, config, dispatcher) for entry in config.models]
+    snapshot = get_runtime_snapshot(request)
+    config = snapshot.config
+    dispatcher = snapshot.dispatcher
+    data = [
+        _model_object(
+            entry,
+            config,
+            dispatcher,
+            provider_enabled=snapshot.is_provider_enabled(entry.provider),
+        )
+        for entry in config.models
+    ]
     if config.routing is not None:
         data.append(
             ModelObject(
                 id=FREE_MODEL_ID,
                 created=config.config_mtime,
                 owned_by=config.owned_by,
-                available=any(m.routing is not None for m in config.models),
+                available=any(
+                    m.routing is not None and snapshot.is_provider_enabled(m.provider)
+                    for m in config.models
+                ),
             )
         )
     return ModelList(data=data)
