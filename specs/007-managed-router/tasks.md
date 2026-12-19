@@ -186,36 +186,142 @@ without its audit record, and routing behavior is unchanged.
 
 **Maps to epic close-out:** `#27 [M6 Epic] Managed Router`
 
-- **T128:** Configure the single container for environment-driven settings, mounted
-  runtime secrets, a persistent SQLite volume, loopback host publishing, a separate
-  unauthenticated `/health` probe, and migrations applied before readiness.
-- **T129:** Document and rehearse backup and restore for both the database and the
-  key ring; verify rotation, migration failure handling and database recovery in a
-  disposable volume. State that losing the master key makes managed keys
-  unrecoverable.
-- **T130:** Run `make check`, `make test-hermetic`, container build/smoke checks,
-  authentication checks and the M6 acceptance scenarios. Record actual results before
-  closing M6.
+- [x] **T128: Configure the single container for environment-driven settings,
+  mounted runtime secrets, a persistent SQLite volume, loopback host publishing,
+  a separate unauthenticated `/health` probe, and migrations applied before
+  readiness.**
+
+  Completed 2026-12-19:
+  - `docker-compose.yml` now passes the M6 runtime settings
+    (`ROUTER_ADMIN_TOKEN`, `ROUTER_ADMIN_TOKEN_FILE`, `ROUTER_KEY_RING_FILE`,
+    `ROUTER_AUDIT_RETENTION_DAYS`), mounts `./secrets` read-only at
+    `/run/secrets`, gives the data volume the stable name `free-router-data`,
+    keeps loopback-only publishing (`127.0.0.1:8000`), and retains the separate
+    unauthenticated `/health` healthcheck. Stale “no authentication layer”
+    comments were removed.
+  - `.env.example` documents the Admin token, key-ring file and environment
+    forms, mutual exclusion, audit retention, and the unconfigured-admin
+    behavior. `secrets/*` is gitignored except for the empty `.gitkeep`.
+  - `docs/M6_DEPLOYMENT_AND_RECOVERY.md` documents deployment, secrets,
+    backup/restore and rotation.
+  - `docker compose config` validated the resulting service configuration. An
+    actual `docker compose up` against a disposable volume and temporary secret
+    mount started normally with the optional admin/key-ring variables unset:
+    `/health` returned `200` and `/admin/v1/providers` returned `503
+    admin_unconfigured`. With mounted token and key-ring files supplied through
+    the compose environment, `/health` returned `200`, unauthenticated and
+    invalid-bearer admin requests returned `401`, and an authenticated read
+    returned `200`. Startup already runs Alembic migrations before serving; the
+    image remains non-root (`10001:10001`), Python 3.13, with `/data` as the
+    volume.
+
+- [x] **T129: Document and rehearse backup and restore for both the database and
+  the key ring; verify rotation, migration failure handling and database
+  recovery in a disposable volume. State that losing the master key makes
+  managed keys unrecoverable.**
+
+  Completed 2026-12-19. `docs/M6_DEPLOYMENT_AND_RECOVERY.md` records the
+  software-only backup/recovery procedure and explicitly states that losing
+  every copy of the master key makes managed provider keys unrecoverable.
+
+  Disposable-volume rehearsal (image `free-router:local`, named volume
+  `m6-closeout-data`, mounted token/key-ring files, no external store):
+  - Created a managed key at revision `0` -> revision `1`; confirmed the
+    database held a `v1` encrypted envelope and neither the SQLite file nor the
+    response contained the submitted plaintext.
+  - Restarted against the same volume and key ring -> revision `1` and key
+    metadata restored.
+  - Added `v2` while retaining `v1`, rotated -> `rotated_count=1`,
+    `new_revision=2`, `version_counts` `v2=1`, `v1=0`; retired `v1`, restarted,
+    and read the record at `v2`.
+  - Archived `/data` with the container stopped, started again, changed routing
+    weights to revision `3`, then restored the archive into a clean volume:
+    revision returned to `2`, default weights/latency ceiling restored, and the
+    managed key remained readable at version `v2`.
+  - Started against a disposable database containing a prior model row and an
+    incomplete schema: the migration failure exited non-zero (`3`), prevented
+    readiness, and preserved the prior row/table. Recovery from the verified
+    database archive and matching key ring is documented in the operator guide.
+
+- [x] **T130: Run `make check`, `make test-hermetic`, container build/smoke
+  checks, authentication checks and the M6 acceptance scenarios. Record actual
+  results before closing M6.**
+
+  Completed 2026-12-19:
+  - `make check` green: ruff lint/format, mypy `--strict`, **1110 passed**,
+    markdownlint clean.
+  - `make test-hermetic` green with no provider credentials set: **1110
+    passed**.
+  - `make docker` green: image built, runs as `10001:10001`, healthcheck
+    present, runtime Python 3.13.
+  - Container smoke and disposable-volume recovery rehearsal above passed;
+    authentication checks returned `401` without/with invalid bearer credentials
+    and `200` with the configured bearer, while `/health` stayed `200`.
+  - M6 acceptance scenarios verified by the mapped tests: Scenario 1
+    `test_missing_token_rejected_on_every_admin_route`,
+    `test_health_is_unauthenticated_and_distinct_from_admin_health`;
+    Scenario 2 `test_provider_key_lifecycle_rotates_revision_and_never_leaks`;
+    Scenario 3 `test_key_ring_rotation_reencrypts_and_advances_revision_once`;
+    Scenario 4
+    `test_startup_validation_fails_closed_when_referenced_version_missing`,
+    `test_dispatch_decrypt_failure_is_audited_without_secret_content`;
+    Scenario 5 `test_unauthenticated_auth_failure_is_audited_content_free`,
+    `test_rejected_mutations_are_single_content_free_audit_rows`;
+    Scenario 6 `test_restart_restores_managed_keys_configuration_and_audit`;
+    Scenario 7
+    `test_routing_fallback_single_hop_and_exact_model_invariants`,
+    `test_provider_disable_and_enable_apply_immediately_to_models_and_dispatch`;
+    Scenario 8 disposable-container rehearsal above; Scenario 9
+    `test_statistics_are_aggregate_only_and_never_expose_content`; Scenario 10
+    `test_in_flight_unary_and_streaming_requests_keep_starting_snapshot`;
+    Scenario 11 `test_same_alias_under_two_providers_is_independent`,
+    `test_deleting_sole_key_without_env_key_returns_409_and_keeps_snapshot`;
+    Scenario 12
+    `test_retention_pruning_removes_only_expired_rows_and_audits`;
+    Scenario 13
+    `test_stale_revision_returns_409_across_all_mutation_classes`.
 
 **Batch 5 stop condition:** the container starts without an external store, recovery
 is rehearsed, every exit criterion has evidence, and the report states any carried
 item.
 
+**Milestone Report (M6 — Managed Router):**
+
+- **Scope and non-goals:** implemented managed configuration, encrypted provider
+  keys and rotation, Admin API authentication and CRUD, transactional audit,
+  runtime snapshots and the single-container deployment. Explicit non-goals were
+  preserved: no public anonymous access, no multi-tenancy/RBAC/SSO, no external
+  store/Redis requirement, no HSM/KMS or Web UI, and no routing algorithm
+  redesign. Routing invariants and strict $0 remain unchanged.
+- **Small-sample/operational limitation:** the expense ledger remains local SQLite
+  with a single-writer volume; reconsider only on measured write contention,
+  multi-process need or recovery requirements SQLite cannot meet. Losing the
+  master key ring makes managed provider keys unrecoverable by design.
+- **Carried items:** carried items below remain deferred; the live organic `429`
+  observation remains naturally contingent and was not fault-injected.
+- **Integration & close-out states (kept separate):**
+  1. *Work merged to `M6`:* Batches 0–4 are merged to `M6`; Batch 5
+     (`M6-Batch5-Deployment-Recovery`) is pending review/merge to `M6`.
+  2. *`M6` merged to `main`:* **Not yet merged** (integration PR opens after
+     Batch 5 lands on `M6`).
+  3. *Milestone closed:* **Not yet closed** (closes only after
+     `compare/main...M6` reports `ahead_by: 0`).
+
 ## Exit Criteria
 
 | Criterion | Source | Status | Evidence |
 | :--- | :--- | :--- | :--- |
-| Provider keys encrypted at rest with standard cryptography | ROADMAP M6, epic #27 | Planned | Scenarios 2–4; T117–T120; ADR-0015 |
-| Admin API provides full CRUD for keys, providers, models, quotas and routing policies | ROADMAP M6, epic #27 | Planned | Scenarios 7, 10; T122, T124, T125 |
-| Persistence layer is abstracted to support pluggable backends | Epic #27, issue #30 | Planned | T114–T116; ADR-0014 |
-| Audit records are immutable for their retention window | Epic #27 | Planned | Scenarios 5, 12; T126–T127 |
-| No administrative write without an audit record | Spec § Audit | Planned | T126; Scenario 5 |
-| Runtime configuration applies without restart and without partial state | Spec § Runtime | Planned | Scenario 10; T125, T127 |
-| Managed records override environment defaults with no silent import or fallback | Spec § Precedence | Planned | Scenario 11; T125, T127 |
-| Routing invariants and strict $0 are unchanged | CONSTITUTION §2.1, §7.2; ROADMAP §3.16 | Planned | Scenario 7; T127, T130 |
-| Single container with no external store | ROADMAP M6 | Planned | Scenario 8; T128–T129 |
-| No secret or request content in reads, statistics, audit or logs | CONSTITUTION §9 | Planned | Scenarios 2, 9, 12; T120, T123, T126 |
-| `make check` and `make test-hermetic` are green | CI gate | Planned | T130 |
+| Provider keys encrypted at rest with standard cryptography | ROADMAP M6, epic #27 | **Met** | Scenarios 2–4; T117–T120; ADR-0015; `test_provider_key_lifecycle_rotates_revision_and_never_leaks`, `test_key_ring_rotation_reencrypts_and_advances_revision_once` |
+| Admin API provides full CRUD for keys, providers, models, quotas and routing policies | ROADMAP M6, epic #27 | **Met** | Scenarios 7, 10; T122, T124, T125; `test_authorized_read_surface_returns_accurate_metadata`, `test_model_crud_and_capability_provenance_validation`, `test_quota_and_cooldown_policies_apply_immediately_and_preserve_state`, `test_routing_weights_and_fallback_mutations_validate_and_apply` |
+| Persistence layer is abstracted to support pluggable backends | Epic #27, issue #30 | **Met** | T114–T116; ADR-0014; `tests/test_storage_protocol.py`, `tests/test_storage_sqlite.py`, `tests/test_migrations.py` |
+| Audit records are immutable for their retention window | Epic #27 | **Met** | Scenarios 5, 12; T126–T127; `test_retention_pruning_removes_only_expired_rows_and_audits`, closed-schema assertion |
+| No administrative write without an audit record | Spec § Audit | **Met** | T126; Scenario 5; `test_audit_append_failure_rolls_back_mutation_and_snapshot` |
+| Runtime configuration applies without restart and without partial state | Spec § Runtime | **Met** | Scenario 10; T125, T127; `test_in_flight_unary_and_streaming_requests_keep_starting_snapshot`, `test_restart_restores_managed_keys_configuration_and_audit` |
+| Managed records override environment defaults with no silent import or fallback | Spec § Precedence | **Met** | Scenario 11; T125, T127; `test_same_alias_under_two_providers_is_independent`, `test_deleting_sole_key_without_env_key_returns_409_and_keeps_snapshot`, `tests/test_managed_key_dispatch.py` |
+| Routing invariants and strict $0 are unchanged | CONSTITUTION §2.1, §7.2; ROADMAP §3.16 | **Met** | Scenario 7; T127, T130; `test_routing_fallback_single_hop_and_exact_model_invariants`, full routing/capability/quota suites, `make test-hermetic` |
+| Single container with no external store | ROADMAP M6 | **Met** | Scenario 8; T128–T129; Compose config validation and disposable-volume container rehearsal |
+| No secret or request content in reads, statistics, audit or logs | CONSTITUTION §9 | **Met** | Scenarios 2, 9, 12; T120, T123, T126; `test_provider_key_lifecycle_rotates_revision_and_never_leaks`, `test_statistics_are_aggregate_only_and_never_expose_content` |
+| `make check` and `make test-hermetic` are green | CI gate | **Met** | T130: both green **1110 passed** on 2026-12-19; `make docker` green |
 
 ## Carried Items
 
