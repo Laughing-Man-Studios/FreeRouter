@@ -300,12 +300,12 @@ item.
 - **Carried items:** carried items below remain deferred; the live organic `429`
   observation remains naturally contingent and was not fault-injected.
 - **Integration & close-out states (kept separate):**
-  1. *Work merged to `M6`:* Batches 0–4 are merged to `M6`; Batch 5
-     (`M6-Batch5-Deployment-Recovery`) is pending review/merge to `M6`.
-  2. *`M6` merged to `main`:* **Not yet merged** (integration PR opens after
-     Batch 5 lands on `M6`).
-  3. *Milestone closed:* **Not yet closed** (closes only after
-     `compare/main...M6` reports `ahead_by: 0`).
+  1. *Work merged to `M6`:* all five batches merged to `M6` (Batch 5 via
+     PR #119, merge commit `51b2fe8`).
+  2. *`M6` merged to `main`:* merged via integration PR #120 (merge commit
+     `1e9266d`) on 2026-12-19; `compare/main...M6` reports `ahead_by: 0`.
+  3. *Milestone closed:* milestone #7 `M6: Managed Router` closed on
+     2026-12-19 with 0 open issues; epic #27 closed completed.
 
 ## Exit Criteria
 
