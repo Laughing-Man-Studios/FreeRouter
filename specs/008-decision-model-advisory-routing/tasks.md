@@ -310,15 +310,25 @@ Milestone Verification`
   rate, safe skip reasons, configured utility quota vs verified T136 free-tier
   limits, non-free-tier status, user-request failure impact, and comparison of
   hypothetical vs baseline selections/outcomes against M5 estimates and observed
-  success/tool validity/retries/latency/quota conservation. Use real workload
-  logs/estimates when available; if any minimum sample or M5 estimate floor is not
-  met, record the gap and do not claim the criterion is met. Never use live calls
-  in automated tests and never include prompt text/credentials in the report.
+  success/tool validity/retries/latency/quota conservation. Perform the spec
+  § 12.1 calibration replay offline over the pre-declared `max_weight_adjustment`
+  values (`0`, `0.1`, `0.2`, `0.3`, `0.4`, `0.5`) and, under
+  `best_model_always`, candidate `near_tie_margin` values including `0`, `0.02`
+  and at least one wider value; evaluate each policy and workload class separately,
+  use a separate validation period/sample where available, and record candidate
+  values, per-workload results, limitations and the smallest qualifying setting.
+  Use real workload logs/estimates when available; if any minimum sample or M5
+  estimate floor is not met, record the gap and do not claim the criterion is met.
+  Calibration must make no extra decision-model calls. Never use live calls in
+  automated tests and never include prompt text/credentials in the report.
 - **T150:** Record the explicit promotion decision. Keep `mode: shadow` (never
   silently switch to `active`) unless the recorded T149 evidence meets every
   promotion criterion; if met, document the operator config change and basis, if
-  not, state the reason and retained disabled/shadow state. Confirm no automatic
-  promotion exists and no `quota_conservation_policy` default changes from
+  not, state the reason and retained disabled/shadow state. Record the selected
+  calibrated `max_weight_adjustment`, `near_tie_margin` and policy only when
+  supported by the T149 evidence; if no value qualifies, retain the default and
+  record that no calibrated promotion is claimed. Confirm no automatic promotion
+  exists and no `quota_conservation_policy` default changes from
   `best_model_always`. Update privacy/operator docs with the evaluation outcome
   and any carried caveats (preview contract changes, unverified/verified facts,
   optional rubric follow-on remains out of scope). Do not amend ROADMAP §3.9 or
@@ -335,17 +345,17 @@ Milestone Verification`
   instructions and promotion notes. Confirm no new schema/migration is required.
 - **T152:** Verify every acceptance scenario and invariant, run the project gates
   with no provider credentials, and write the milestone report. Map spec Scenarios
-  1–15 to concrete tests/evidence; verify exact baseline parity, eligibility
+  1–16 to concrete tests/evidence; verify exact baseline parity, eligibility
   boundary, bounded scoring/M5 preservation, default vs opt-in policy, shadow no-
   op, minimization/exclusions/caps, cache/tool-loop/TTL/no raw storage, per-client
   disable, dedicated credentials/project-scoped quota/tier latch, failure
   isolation, single-candidate/explicit no-call, content-free explainability,
-  shadow evaluation/promotion and question-set versioning. Run `make check` and
-  `make test-hermetic` (green with no provider credentials), and `make docker` if
-  deployment/config files changed; record actual results. Report three separate
-  states honestly: work merged to `M8`, `M8` merged to `main` (integration PR),
-  and milestone closure; list carried items. Close child issues/epic only after
-  verified evidence exists.
+  shadow evaluation/promotion, question-set versioning and offline weight
+  calibration. Run `make check` and `make test-hermetic` (green with no provider
+  credentials), and `make docker` if deployment/config files changed; record actual
+  results. Report three separate states honestly: work merged to `M8`, `M8` merged
+  to `main` (integration PR), and milestone closure; list carried items. Close
+  child issues/epic only after verified evidence exists.
 
 **Batch 4 stop condition:** shadow evidence or an explicit unmet-criteria record
 exists; active mode remains disabled unless criteria are met; documentation and
@@ -359,7 +369,7 @@ states without claiming a state that has not happened.
 | :--- | :--- | :--- | :--- |
 | Enabled stage uses signals only among eligible candidates, decisions explainable from structured logs | spec §§ 7, 10; ADR-0016 | T143–T147 | eligibility/parity tests, bounded scoring tests, typed log record tests |
 | Disabled/unavailable stage matches M4 (and M5 when telemetry enabled) | spec §§ 1, 9, 11; ADR-0016/0017 | T143, T146, T148 | disabled parity, skip/failure isolation, shadow no-op tests |
-| Shadow-mode evaluation against criteria defined at milestone start | spec § 12; ADR-0016 | T149–T150 | recorded coverage, health/$0, outcome deltas and explicit promotion decision |
+| Shadow-mode evaluation and calibration against criteria defined at milestone start | spec §§ 12, 12.1; ADR-0016 | T149–T150 | recorded coverage, health/$0, outcome deltas, calibration grid/results and explicit promotion/calibration decision |
 | Verified free-tier operation, no paid fallback, documented quota-conservation choice | spec §§ 3, 8; ADR-0016/0017 | T136, T138, T145, T149 | verified source facts/date, quota/latch tests, default `best_model_always` evidence |
 | Inputs minimized/bounded/cached; opt-in off by default, per-client disable, privacy docs | spec §§ 1, 5–6; ADR-0017 | T134–T135, T139–T142, T151 | extractor/cache/disable tests, default config check, privacy guide |
 | Decision model never determines eligibility/quota/capability/context fit or answers chat | spec Scope/§ 2/§ 7; ADR-0017 | T137–T138, T143 | utility isolation/no `/v1/models`/no chat dispatch/eligibility tests |
@@ -373,8 +383,12 @@ states without claiming a state that has not happened.
 - **Privacy/isolation gate:** Batch 1 and Batch 2 controls must pass before
   Batch 3 scoring/shadow is enabled.
 - **Promotion gate:** active mode and any influence beyond default near-tie policy
-  require T149 evidence satisfying all spec § 12 criteria; otherwise stay shadow/
-  disabled and record why.
+  require T149 evidence satisfying all spec § 12 criteria and the spec § 12.1
+  calibration procedure; otherwise stay shadow/disabled and record why.
+- **Calibration gate:** weight magnitude, near-tie margin and policy are selected
+  only from recorded shadow replays using the pre-declared grid, separate
+  validation evidence where available and the smallest qualifying value. No
+  runtime auto-tuning or selection based only on classifier labels is allowed.
 - **No paid path gate:** any deviation toward paid/billing/automatic upgrade is
   out of scope and must not be implemented as a fallback; stop and record if
   verified provider terms cannot satisfy strict $0.

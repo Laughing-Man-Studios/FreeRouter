@@ -235,6 +235,15 @@ credential-free. Batch 4 runs shadow evaluation against the promotion criteria i
 the minimum/duration/outcome evidence is unavailable. Promotion is an explicit
 operator config change, never automatic.
 
+Magnitude calibration is an explicit offline step before promotion (spec § 12.1).
+The recorded shadow records are replayed across the pre-declared
+`max_weight_adjustment` grid and, under `best_model_always`, candidate
+`near_tie_margin` values, evaluating policies and workload classes separately.
+The operator chooses the smallest magnitude meeting the outcome and guardrails,
+or records that no value qualifies and stays in `shadow`. Calibration makes no
+decision-model call and spends no additional quota; no runtime auto-tuning or
+learned magnitude is added.
+
 A new operator/privacy guide (`docs/M8_ADVISORY_ROUTING_AND_PRIVACY.md`) documents
 opt-in behavior, dedicated Google project/key setup, exact derived env names,
 excerpt minimization/exclusions/caps, TTL cache and tool-loop reuse, per-client
@@ -462,11 +471,15 @@ billing API is introduced.
 - Record shadow evaluation results (or the precise lack of qualifying evidence)
   against coverage, health/$0, outcome and privacy criteria in spec § 12; do not
   enable active mode unless all criteria are met and recorded.
+- Perform and record the spec § 12.1 calibration replay over the pre-declared
+  `max_weight_adjustment`/`near_tie_margin` grid with workload segmentation,
+  separate validation sample where available, smallest qualifying value selection
+  and no additional provider calls, or record why no value qualifies.
 - Verify `.env.example`, compose pass-through, shipped `config.yaml` absence and
   operator/privacy guide. Confirm optional advisory credentials do not break the
   credential-free default deployment.
 - Run `make check` and `make test-hermetic` green with no provider credentials;
-  run `make docker` if container/config deployment files changed. Verify all 15
+  run `make docker` if container/config deployment files changed. Verify all 16
   acceptance scenarios map to tests/evidence and record actual command results.
 - Produce the milestone report with separate states for work merged to `M8`, `M8`
   merged to `main`, and milestone closure, plus carried items (preview API
@@ -491,7 +504,16 @@ billing API is introduced.
   and reorder a correct baseline ranking; output probabilities are not truth.
   Mitigation: bounded adjustment, confidence weighting, default near-tie-only
   policy, no eligibility effect, versioned mapping, full explainability, explicit
-  operator promotion criteria.
+  operator promotion criteria and offline magnitude calibration within the
+  configured bound.
+- **Calibration can overfit a small sample.** Choosing a magnitude from the same
+  records used to judge success, or preferring the largest value that changes more
+  winners, can select noise and make routing less predictable. Mitigation: every
+  candidate setting is replayed offline over shadow records, objective and
+  guardrails are declared before examining values, workload classes are evaluated
+  separately, a validation period/sample is used where available, the smallest
+  qualifying magnitude is chosen, and no optimality claim is made when evidence
+  is insufficient.
 - **Default policy limits benefit.** `best_model_always` mostly logs signals except
   near-ties, so quota conservation under option 1 is limited. That is deliberate to
   preserve §3.9; option 2 is explicit opt-in and needs its own outcome evidence.
@@ -525,6 +547,10 @@ billing API is introduced.
   mechanics and tie-breaking, and can never change eligibility (ADR-0016).
 - The default `quota_conservation_policy` is `best_model_always` within a near-tie
   margin, preserving §3.9; `best_model_when_it_matters` is opt-in (ADR-0016).
+- `max_weight_adjustment` and `near_tie_margin` are calibrated offline from
+  recorded shadow evidence before promotion, choosing the smallest qualifying
+  value; no automatic tuning, learned magnitude or live search is added
+  (ADR-0016, spec § 12.1).
 - Shadow mode computes and logs hypothetical results without changing actual
   routing; ADR-0013's rejection of live shadow chat-policy experiments is
   preserved because this is an opt-in utility-resource call only (ADR-0016).

@@ -444,6 +444,42 @@ If criteria are not met, the stage stays disabled or in shadow; no automatic
 promotion is implemented. The shadow-evaluation report records sample sizes,
 skip reasons, quota and tier status, metric deltas and the promotion decision.
 
+### 12.1 Weight-magnitude calibration
+
+The magnitude of advisory influence is a deliberate operator calibration, not an
+automatic or adaptive process. `max_weight_adjustment` is the primary magnitude
+control; `near_tie_margin` and `quota_conservation_policy` determine whether a
+change in score can affect the winner. Calibration is performed against recorded
+shadow evidence before promotion:
+
+1. **Define the objective and guardrails first.** Select the primary outcome from
+   the § 12 outcome thresholds before examining candidate values. Guardrails
+   require no regression in observed success or tool-call validity, no increase in
+   retries, and no unexplained latency or quota regression. Evaluate
+   OpenHands/agentic/tool-use requests separately from non-tool chat/extraction
+   requests where sample sizes permit.
+2. **Replay shadow records offline.** Recompute adjusted weights, scores and
+   hypothetical selections from recorded advisory records for a pre-declared grid
+   of `max_weight_adjustment` values across `[0, 0.5]`, including at least `0`,
+   `0.1`, `0.2`, `0.3`, `0.4` and `0.5`. Under `best_model_always`, also evaluate
+   candidate `near_tie_margin` values including `0`, the default `0.02`, and at
+   least one wider value. Evaluate each quota-conservation policy separately.
+   Calibration makes no decision-model call and spends no additional utility
+   quota.
+3. **Use a separate validation period or sample** from the one used to choose the
+   value where the evidence supports it. Do not claim success using only the same
+   records that selected the value; record small-sample and overfitting
+   limitations.
+4. **Choose the smallest magnitude that meets the objective and all guardrails**
+   for the workloads being promoted. A larger value is not preferred merely because
+   it changes more selections. If no value meets the criteria, do not promote and
+   remain in `shadow`, recording the unmet gap. No value is claimed optimal.
+5. **Record the calibration decision.** Record candidate values, sample sizes,
+   per-workload results, selected and rejected values, policy and margin,
+   rationale, and limitations in the promotion report and operator documentation.
+   The selected values are explicit configuration; no runtime auto-tuning, learned
+   magnitude or live search is added.
+
 ## Behavioral Rules
 
 1. With no `advisory` block, behavior is identical to the existing M4/M5/M6
@@ -486,6 +522,10 @@ skip reasons, quota and tier status, metric deltas and the promotion decision.
     has a content-free `advisory` record in structured logs; no excerpt, secret
     or raw provider error text is logged.
 15. No exploratory rubric scoring of responses is implemented in M8.
+16. Weight magnitude and near-tie policy are calibrated offline from recorded
+    shadow evidence before promotion; the smallest setting meeting the outcome
+    and guardrail criteria is chosen, and no automatic tuning or live search is
+    implemented.
 
 ## Acceptance Scenarios
 
@@ -544,6 +584,12 @@ skip reasons, quota and tier status, metric deltas and the promotion decision.
 15. **Question-set versioning.** Two configurations with different question-set
     versions/content produce separate cache entries and distinct version labels
     in logs; malformed/duplicate question definitions fail startup validation.
+16. **Weight calibration.** Recorded shadow decisions can be replayed offline
+    across the pre-declared `max_weight_adjustment` and (under
+    `best_model_always`) `near_tie_margin` grid without additional provider calls;
+    the selected value is the smallest that meets the defined outcome and
+    guardrails, or the report records that no value qualifies; the chosen value,
+    sample, policy and limitations are recorded and no automatic tuning occurs.
 
 ## Edge Cases
 

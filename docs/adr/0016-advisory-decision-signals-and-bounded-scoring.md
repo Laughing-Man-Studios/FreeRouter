@@ -115,6 +115,20 @@ mechanics. Active influence begins only after recorded promotion evidence.**
    missing/oversized input, single candidate) maps to a safe skip reason and
    baseline M4/M5 routing. No new HTTP error or response field is introduced, and
    a failure never changes chat quota, cooldown, fallback rules or provider state.
+10. **Magnitude is calibrated from shadow evidence, not guessed or auto-tuned.**
+    `max_weight_adjustment` is the primary magnitude control, with
+    `near_tie_margin` and `quota_conservation_policy` determining whether a score
+    change can affect the winner. Before promotion, recorded shadow decisions are
+    replayed offline over a pre-declared grid: `max_weight_adjustment` across
+    `[0, 0.5]` including `0`, `0.1`, `0.2`, `0.3`, `0.4` and `0.5`, and, under
+    `best_model_always`, candidate `near_tie_margin` values including `0`, the
+    default `0.02` and a wider value. Each policy and workload class is evaluated
+    separately, with a separate validation period or sample where available.
+    The operator selects the smallest magnitude that meets the pre-declared
+    outcome and guardrails, or records that no value qualifies and remains in
+    `shadow`. The procedure is specified in spec § 12.1. Calibration makes no
+    extra decision-model call, and no runtime auto-tuning, learned magnitude or
+    live search is added.
 
 ## 3. Reasoning
 
@@ -152,6 +166,17 @@ question's contribution by its reported confidence lets an uncertain response
 collapse toward neutral, and `max_weight_adjustment` caps the total influence even
 for a confident wrong answer. No signal can force an ineligible or zero-weight
 route.
+
+**A bound is necessary but the bound's value is an empirical policy choice.**
+Choosing one magnitude by intuition either leaves the stage ineffective or lets
+classifier noise dominate. Selecting the largest value that changes the most
+winners is not a quality argument, and tuning against the classifier's own labels
+mistakes agreement for correctness. Offline replay of recorded shadow decisions
+makes calibration cheap, reproducible and quota-free; comparing against observed
+outcomes and M5 estimates grounds it in the deployment's actual behaviour, and a
+separate validation window exposes overfitting. Preferring the smallest qualifying
+magnitude keeps routing as close to the established M4/M5 policy as the evidence
+allows and avoids claiming an optimum the data cannot establish.
 
 **Shadow mode is a different experiment from the one ADR-0013 rejected.** ADR-0013
 objected to running an alternative *chat* policy on shared chat quota and
@@ -206,6 +231,21 @@ operator did not request.
 **Automatic promotion when metrics look good.** Rejected: no operator control, no
 review of the full criteria, and risk of enabling influence on a partial sample.
 
+**Runtime auto-tuning or a live search for the best magnitude.** Rejected: it
+changes routing policy without review, spends utility quota, is difficult to
+explain or reproduce, and can chase noise. Calibration is an explicit offline
+replay of recorded decisions with a recorded operator choice; no learned
+magnitude or feedback loop is added.
+
+**Choosing the largest adjustment that changes the most winners.** Rejected:
+change volume is not evidence of improvement, and a larger magnitude amplifies
+both useful signal and confident mistakes. The procedure selects the smallest
+magnitude that meets the declared outcome and guardrails.
+
+**Calibrating against the decision model's own predicted labels.** Rejected: the
+probabilities are not ground truth. Calibration uses observed outcomes and M5
+estimates, with classifier labels only as the treatment being evaluated.
+
 **Logging raw prompts or provider responses to explain decisions.** Rejected by
 CONSTITUTION §9 and §9.1; the closed numeric record and safe reasons are
 sufficient.
@@ -228,6 +268,8 @@ gives all questions and shadow is computed from the same validated response.
   ADR-0013, and produce the evidence needed for promotion.
 - **Promotion is an operator decision backed by pre-declared metrics**, and
   failure paths leave the user request unaffected.
+- **Magnitude is calibrated against recorded shadow evidence rather than guessed
+  or tuned live**, using observed outcomes and a validation split where available.
 - **Logs explain both applied and skipped decisions without content leakage.**
 
 ### Negative / Trade-offs
@@ -253,6 +295,12 @@ gives all questions and shadow is computed from the same validated response.
 - **Option 2 needs its own evidence.** If an operator opts in, the outcome
   comparison must be interpreted with the policy in force; the default report does
   not automatically validate broader reordering.
+- **Calibration can overfit small samples or reward change volume.** The procedure
+  mitigates this by declaring the objective and guardrails first, evaluating
+  workload classes separately, using a validation period/sample where available,
+  and selecting the smallest qualifying magnitude, but a small or unrepresentative
+  shadow sample can still produce a poorly calibrated value. The report records that
+  limitation rather than claiming optimality.
 
 ## 6. Verification
 
@@ -279,4 +327,9 @@ Discharged when:
 7. Batch 4 records shadow evaluation against every spec § 12 criterion (or the
    unmet gap); active mode is absent from default configuration and enabled only
    after recorded criteria are met.
-8. `make check` and `make test-hermetic` are green without provider credentials.
+8. Batch 4 records the spec § 12.1 calibration replay over the pre-declared
+   magnitude and margin grid, with workload segmentation, a separate validation
+   sample where available, explicit selected/rejected values and limitations.
+   Calibration makes no extra decision-model call, selects the smallest qualifying
+   value or records that none qualifies, and no automatic tuning exists.
+9. `make check` and `make test-hermetic` are green without provider credentials.
