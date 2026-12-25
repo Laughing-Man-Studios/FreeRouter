@@ -1,0 +1,47 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="section-header">
+  <h1>Quotas &amp; Cooldowns</h1>
+  <button id="quotas-refresh" type="button">Refresh</button>
+</div>
+
+<section class="card">
+  <h2>Global Quota Policy</h2>
+  <form id="global-quota-form">
+    <div class="form-row">
+      <div>
+        <label for="quota-safety-margin">Estimation Safety Margin</label>
+        <input id="quota-safety-margin" type="number" step="0.01" min="1" required>
+      </div>
+      <div>
+        <label for="quota-output-assumption">Output Token Assumption</label>
+        <input id="quota-output-assumption" type="number" step="1" min="1" required>
+      </div>
+    </div>
+    <button type="submit" class="primary">Save Quota Policy</button>
+  </form>
+</section>
+
+<section class="card">
+  <h2>Global Cooldown Policy</h2>
+  <form id="global-cooldown-form">
+    <div class="form-row">
+      <div>
+        <label for="max-cooldown-seconds">Max Cooldown Seconds</label>
+        <input id="max-cooldown-seconds" type="number" step="1" min="1" required>
+      </div>
+    </div>
+    <button type="submit" class="primary">Save Cooldown Policy</button>
+  </form>
+</section>
+
+<section class="card">
+  <h2>Active Cooldowns</h2>
+  <div class="table-wrap" id="active-cooldowns-table"></div>
+</section>
+
+<section class="card">
+  <h2>Per-Model Quota &amp; Cooldown Settings</h2>
+  <div class="table-wrap" id="model-quotas-table"></div>
+</section>
+{% endblock %}

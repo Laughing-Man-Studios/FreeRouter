@@ -1,0 +1,48 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="section-header">
+  <h1>Audit Log</h1>
+  <div class="inline-actions">
+    <button id="audit-prune-btn" type="button" class="danger">Prune Expired Events</button>
+    <button id="audit-refresh" type="button">Refresh</button>
+  </div>
+</div>
+
+<section class="card">
+  <form id="audit-filter-form">
+    <div class="form-row">
+      <div>
+        <label for="aud-resource-type">Resource Type</label>
+        <input id="aud-resource-type" type="text">
+      </div>
+      <div>
+        <label for="aud-resource-id">Resource ID</label>
+        <input id="aud-resource-id" type="text">
+      </div>
+      <div>
+        <label for="aud-action">Action</label>
+        <input id="aud-action" type="text">
+      </div>
+      <div>
+        <label for="aud-outcome">Outcome</label>
+        <select id="aud-outcome">
+          <option value="">Any</option>
+          <option value="success">success</option>
+          <option value="rejected">rejected</option>
+          <option value="failed">failed</option>
+          <option value="error">error</option>
+        </select>
+      </div>
+    </div>
+    <button type="submit" class="primary">Filter</button>
+  </form>
+</section>
+
+<section class="card">
+  <div class="section-header">
+    <h2>Events</h2>
+    <span id="audit-meta" class="muted"></span>
+  </div>
+  <div class="table-wrap" id="audit-table"></div>
+</section>
+{% endblock %}

@@ -20,6 +20,7 @@ from typing import Any
 import httpx
 from pydantic import ValidationError
 
+from free_router.core.capabilities import RequestRequirements
 from free_router.core.config import (
     KEY_ALIAS_PATTERN,
     Capabilities,
@@ -32,6 +33,13 @@ from free_router.core.config import (
     key_cap_for,
     key_env_var,
 )
+from free_router.core.exceptions import (
+    NoAvailableCapacityError,
+    PersistenceUnavailableError,
+    ProviderRateLimitError,
+    RouterBaseError,
+)
+from free_router.core.routing import RoutingPreview, preview_selection
 from free_router.core.snapshot import (
     RuntimeSnapshot,
     build_candidate_snapshot,
@@ -62,12 +70,16 @@ from free_router.storage.models import (
     AuditEventRecord,
     AuditOutcome,
     AuditQuery,
+    DecisionDetailRecord,
+    DecisionQuery,
+    DecisionSummaryRecord,
     ManagedConfigRecord,
     ManagedResourceType,
     ModelMetricsAggregate,
     ObservationSummary,
     ProviderKeyMetadata,
     StorageHealth,
+    WindowedStatsSummary,
 )
 from free_router.storage.protocol import StorageBackend
 
@@ -658,6 +670,89 @@ class AdminService:
         summary = await self._storage.metrics.summarize_observations(since=since)
         aggregates = await self._storage.metrics.list_model_aggregates()
         return summary, aggregates
+
+    async def get_windowed_statistics(
+        self, window: str
+    ) -> tuple[WindowedStatsSummary, list[ModelMetricsAggregate]]:
+        summary = await self._storage.metrics.summarize_window(window)
+        aggregates = await self._storage.metrics.list_model_aggregates()
+        return summary, aggregates
+
+    async def list_decisions(self, query: DecisionQuery) -> tuple[list[DecisionSummaryRecord], int]:
+        return await self._storage.metrics.list_decisions(query)
+
+    async def get_decision(self, decision_id: int) -> DecisionDetailRecord:
+        record = await self._storage.metrics.get_decision(decision_id)
+        if record is None:
+            raise AdminNotFoundError("Decision not found.", code="decision_not_found")
+        return record
+
+    async def preview_routing(
+        self,
+        *,
+        weights: RoutingWeights | None,
+        latency_ceiling_ms: int | None,
+        input_tokens: int,
+        reserved_output: int | None,
+        requires_tools: bool,
+        requires_vision: bool,
+        requires_json_schema: bool,
+        requires_streaming: bool,
+    ) -> tuple[int, RoutingPreview]:
+        """Run a read-only routing preview against the active snapshot."""
+        snap = self._get_snapshot()
+        if snap.config.routing is None:
+            raise AdminValidationError(
+                "Routing policy is not configured.", code="routing_not_configured"
+            )
+        resolved_output = (
+            reserved_output
+            if reserved_output is not None
+            else snap.config.quota.output_token_assumption
+        )
+        requirements = RequestRequirements(
+            requires_tools=requires_tools,
+            requires_vision=requires_vision,
+            requires_json_schema=requires_json_schema,
+            requires_streaming=requires_streaming,
+            input_tokens=input_tokens,
+            reserved_output=resolved_output,
+        )
+
+        def _readonly_probe(model: ModelConfig, estimated_tokens: int) -> RouterBaseError | None:
+            if not snap.is_provider_enabled(model.provider):
+                return NoAvailableCapacityError(
+                    f"Provider '{model.provider}' is disabled by administrative policy."
+                )
+            if self._cooldown.persistence_degraded(model.provider, model.provider_id):
+                return PersistenceUnavailableError(
+                    f"Model '{model.provider_id}' unavailable: rate limit persistence degraded."
+                )
+            if self._cooldown.is_cooling(model.provider, model.provider_id):
+                remaining = round(self._cooldown.remaining(model.provider, model.provider_id), 3)
+                return ProviderRateLimitError(
+                    f"Model '{model.provider_id}' is rate limited for another {remaining}s."
+                )
+            if self._breaker.blocks(model.provider, model.provider_id, estimated_tokens):
+                return NoAvailableCapacityError(
+                    f"Model '{model.provider_id}' is degraded for requests of this size."
+                )
+            if not self._quota.available(model.provider, model.provider_id):
+                return NoAvailableCapacityError(
+                    f"No quota remains for model '{model.provider_id}'."
+                )
+            return None
+
+        estimate_lookup = self._telemetry.estimates_for if self._telemetry is not None else None
+        preview = preview_selection(
+            snap.config,
+            requirements,
+            weights=weights,
+            latency_ceiling_ms=latency_ceiling_ms,
+            capacity_probe=_readonly_probe,
+            estimate_lookup=estimate_lookup,
+        )
+        return snap.revision, preview
 
     async def list_audit_events(self, query: AuditQuery) -> tuple[list[AuditEventRecord], int]:
         items = await self._storage.audit.list_events(query)

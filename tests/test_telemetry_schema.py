@@ -40,6 +40,7 @@ def test_aggregate_columns_are_estimates_only() -> None:
 def test_observation_columns_carry_no_payload() -> None:
     assert _columns(telemetry_observations_table) == {
         "id",
+        "request_id",
         "created_at",
         "provider",
         "model_id",

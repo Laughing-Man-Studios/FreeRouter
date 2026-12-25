@@ -13,7 +13,9 @@ logger object or metadata mapping has to be threaded through call stacks.
 
 import json
 import logging
+import re
 import sys
+import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -60,13 +62,31 @@ _CONTEXT_VARS: dict[str, ContextVar[Any]] = {
 NORMALISED_LOGGERS = ("uvicorn", "uvicorn.error", "uvicorn.access", "httpx", "httpcore")
 """Third-party loggers forced onto the root JSON handler, to avoid duplicate output."""
 
+REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+"""Safe visible character set and length bound for inbound X-Request-ID."""
+
 __all__ = [
     "NORMALISED_LOGGERS",
+    "REQUEST_ID_PATTERN",
     "JsonFormatter",
     "configure_logging",
     "current_context",
+    "is_valid_request_id",
     "log_context",
+    "normalize_request_id",
 ]
+
+
+def is_valid_request_id(value: str) -> bool:
+    """Return ``True`` if ``value`` matches the bounded safe X-Request-ID set."""
+    return bool(REQUEST_ID_PATTERN.fullmatch(value))
+
+
+def normalize_request_id(value: str | None) -> str:
+    """Accept a valid bounded X-Request-ID or generate a 32-hex UUID."""
+    if value is not None and is_valid_request_id(value):
+        return value
+    return uuid.uuid4().hex
 
 
 @contextmanager

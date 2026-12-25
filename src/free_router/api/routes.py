@@ -213,11 +213,7 @@ async def chat_completions(
     decision_dict: dict[str, Any] | None = None
     if target.selection == "auto":
         assert routing_decision is not None
-        decision_dict = {
-            "weights": routing_decision.weights.model_dump(),
-            "candidates": [c.model_dump() for c in routing_decision.candidates],
-            "selected": routing_decision.selected,
-        }
+        decision_dict = routing_decision.model_dump(mode="json")
         logger.info(
             "routing_decision: requested 'free', selected '%s' with score %s",
             target.model.id,
@@ -267,6 +263,7 @@ async def chat_completions(
         data={"client_request": payload, "normalized": effective_request.model_dump()},
     )
 
+    req_id: str | None = getattr(request.state, "request_id", None)
     if effective_request.stream:
         return await _stream_response(
             request=request,
@@ -276,6 +273,7 @@ async def chat_completions(
             provider=provider,
             provider_id=provider_id,
             decision=decision_dict,
+            request_id=req_id,
         )
 
     # The context is opened here rather than inside the dispatcher so that every
@@ -286,7 +284,11 @@ async def chat_completions(
     started = time.perf_counter()
     with log_context(model=target.model.id, provider=provider):
         outcome = await dispatcher.dispatch(
-            effective_request, provider, provider_id, decision=decision_dict
+            effective_request,
+            provider,
+            provider_id,
+            decision=decision_dict,
+            request_id=req_id,
         )
         logger.info(
             "dispatch_completed",
@@ -323,6 +325,7 @@ async def _stream_response(
     provider: str,
     provider_id: str,
     decision: dict[str, Any] | None = None,
+    request_id: str | None = None,
 ) -> StreamingResponse:
     """Open an SSE response, or raise before any bytes are committed.
 
@@ -352,6 +355,7 @@ async def _stream_response(
             provider=provider,
             model_id=provider_id,
             decision=decision,
+            request_id=request_id,
         )
         logger.info(
             "dispatch_completed",

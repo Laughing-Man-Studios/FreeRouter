@@ -1,0 +1,30 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="section-header">
+  <h1>Provider &amp; Model Registry</h1>
+  <button id="providers-refresh" type="button">Refresh</button>
+</div>
+
+<section class="card">
+  <h2>Providers</h2>
+  <p class="muted">
+    Enabling a disabled provider requires a current-process passing health check once health
+    gating is active. Provider deletion is intentionally disabled in M7.
+  </p>
+  <div class="table-wrap" id="providers-table"></div>
+</section>
+
+<section class="card" id="templates-section">
+  <h2>Provider Templates &amp; Health Checks</h2>
+  <div id="templates-status" class="muted">Loading catalog status...</div>
+  <div class="table-wrap" id="templates-table"></div>
+</section>
+
+<section class="card">
+  <div class="section-header">
+    <h2>Models</h2>
+    <button id="add-model-btn" type="button" class="primary">Add / Override Model</button>
+  </div>
+  <div class="table-wrap" id="models-table"></div>
+</section>
+{% endblock %}

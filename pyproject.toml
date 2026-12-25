@@ -19,6 +19,7 @@ dependencies = [
     "cryptography",
     "aiosqlite",
     "alembic",
+    "jinja2",
     # `[asyncio]` pulls greenlet, which SQLAlchemy's async layer requires.
     # Declaring plain `sqlalchemy` makes create_async_engine fail at import.
     "sqlalchemy[asyncio]",

@@ -266,6 +266,7 @@ telemetry_observations_table = Table(
     "telemetry_observations",
     metadata,
     Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("request_id", String, nullable=True),
     Column("created_at", String, nullable=False, index=True),
     Column("provider", String, nullable=False),
     Column("model_id", String, nullable=False),
@@ -286,6 +287,7 @@ telemetry_observations_table = Table(
         "model_id",
         "created_at",
     ),
+    Index("ix_telemetry_observations_request_id", "request_id"),
 )
 """Per-request telemetry observations. Metadata only – no prompt or completion text
 (CONSTITUTION §9.1). Pruned by age (``retention_days``) and count (``max_observations``).
