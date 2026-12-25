@@ -129,3 +129,110 @@ def test_dockerfile_has_no_node_stage() -> None:
     dockerfile = Path("Dockerfile").read_text(encoding="utf-8").lower()
     assert "from node" not in dockerfile
     assert "npm " not in dockerfile
+
+
+def test_admin_catchall_shell_and_json_api_404(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """/admin/* falls back to the content-free shell; /admin/v1/* stays JSON 404."""
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(
+        """
+models:
+  - id: google/test-model
+    provider: google
+    provider_id: test-model
+    capabilities:
+      context_window: {value: 32000, provenance: published, source: "https://example.com"}
+      supports_streaming: {value: true, provenance: published, source: "https://example.com"}
+      supports_tools: {value: false, provenance: published, source: "https://example.com"}
+      supports_vision: {value: false, provenance: published, source: "https://example.com"}
+      supports_json_schema: {value: false, provenance: published, source: "https://example.com"}
+    key_aliases: [primary]
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("ROUTER_DB_PATH", str(tmp_path / "ui-catchall.db"))
+    monkeypatch.setenv("ROUTER_CONFIG_PATH", str(cfg_path))
+    monkeypatch.setenv("ROUTER_ADMIN_TOKEN", "ui-test-bearer-token-1234")
+    monkeypatch.setenv("GOOGLE_KEY_PRIMARY", "fake-google-key")
+
+    with TestClient(create_app()) as client:
+        shell = client.get("/admin/unknown")
+        assert shell.status_code == 200
+        assert "text/html" in shell.headers["content-type"]
+        assert shell.headers["content-security-policy"] == ADMIN_CSP
+        assert "auth-gate" in shell.text
+
+        auth = {"Authorization": "Bearer ui-test-bearer-token-1234"}
+        for api_path in ("/admin/v1", "/admin/v1/unknown", "/admin/v1/nested/unknown"):
+            api = client.get(api_path, headers=auth)
+            assert api.status_code == 404, api_path
+            assert "application/json" in api.headers["content-type"], api_path
+            body = api.json()
+            assert "error" in body, api_path
+
+
+def test_ui_required_controls_and_auth_reset_clear_operational_state() -> None:
+    """Shell templates expose the review-required controls and app.js clears them on 401."""
+    providers_html = (UI_TEMPLATES_DIR / "providers.html").read_text(encoding="utf-8")
+    for control_id in (
+        "templates-table",
+        "health-check-panel",
+        "health-check-form",
+        "health-check-result",
+        "add-model-btn",
+        "models-table",
+    ):
+        assert f'id="{control_id}"' in providers_html
+
+    quotas_html = (UI_TEMPLATES_DIR / "quotas.html").read_text(encoding="utf-8")
+    for control_id in (
+        "model-quotas-table",
+        "active-breakers-table",
+        "active-cooldowns-table",
+    ):
+        assert f'id="{control_id}"' in quotas_html
+
+    audit_html = (UI_TEMPLATES_DIR / "audit.html").read_text(encoding="utf-8")
+    for control_id in ("aud-actor", "aud-since", "aud-until"):
+        assert f'id="{control_id}"' in audit_html
+
+    overview_html = (UI_TEMPLATES_DIR / "overview.html").read_text(encoding="utf-8")
+    for control_id in ("overview-quotas", "overview-cooldowns", "analytics-outcomes"):
+        assert f'id="{control_id}"' in overview_html
+
+    js = (UI_STATIC_DIR / "app.js").read_text(encoding="utf-8")
+    assert "resetToAuthGate" in js
+    assert "clearOperationalData" in js
+    assert "pooling permitted" in js
+    assert "decision-detail-card" in js
+    assert "provider-templates" in js
+    assert "health-check" in js
+    # Both authentication failure paths must funnel through resetToAuthGate.
+    assert 'resetToAuthGate("Session token missing or rejected (401)' in js
+    assert js.count("resetToAuthGate(") >= 3
+
+
+def test_ui_assets_are_importable_package_resources() -> None:
+    """UI templates and static assets live inside the installed package."""
+    from importlib import resources
+
+    ui = resources.files("free_router.ui")
+    for relative in (
+        "static/app.js",
+        "static/app.css",
+        "static/htmx.min.js",
+        "templates/base.html",
+        "templates/overview.html",
+        "templates/providers.html",
+        "templates/quotas.html",
+        "templates/routing.html",
+        "templates/decisions.html",
+        "templates/audit.html",
+        "templates/keys.html",
+    ):
+        assert ui.joinpath(relative).is_file(), relative
+
+    pyproject = Path("pyproject.toml").read_text(encoding="utf-8")
+    assert 'packages = ["src/free_router"]' in pyproject

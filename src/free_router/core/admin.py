@@ -35,8 +35,6 @@ from free_router.core.config import (
 )
 from free_router.core.exceptions import (
     NoAvailableCapacityError,
-    PersistenceUnavailableError,
-    ProviderRateLimitError,
     RouterBaseError,
 )
 from free_router.core.routing import RoutingPreview, preview_selection
@@ -724,23 +722,12 @@ class AdminService:
                 return NoAvailableCapacityError(
                     f"Provider '{model.provider}' is disabled by administrative policy."
                 )
-            if self._cooldown.persistence_degraded(model.provider, model.provider_id):
-                return PersistenceUnavailableError(
-                    f"Model '{model.provider_id}' unavailable: rate limit persistence degraded."
-                )
-            if self._cooldown.is_cooling(model.provider, model.provider_id):
-                remaining = round(self._cooldown.remaining(model.provider, model.provider_id), 3)
-                return ProviderRateLimitError(
-                    f"Model '{model.provider_id}' is rate limited for another {remaining}s."
-                )
-            if self._breaker.blocks(model.provider, model.provider_id, estimated_tokens):
-                return NoAvailableCapacityError(
-                    f"Model '{model.provider_id}' is degraded for requests of this size."
-                )
-            if not self._quota.available(model.provider, model.provider_id):
-                return NoAvailableCapacityError(
-                    f"No quota remains for model '{model.provider_id}'."
-                )
+            try:
+                # Reuse the dispatcher's capacity gate so preview cannot drift
+                # from dispatch's quota/cooldown/breaker rules (spec §3 step 2).
+                snap.dispatcher._check_capacity(model.provider, model.provider_id, estimated_tokens)
+            except RouterBaseError as exc:
+                return exc
             return None
 
         estimate_lookup = self._telemetry.estimates_for if self._telemetry is not None else None

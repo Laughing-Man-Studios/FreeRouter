@@ -368,7 +368,7 @@ class TelemetryStore:
         total = int((await conn.execute(count_stmt)).scalar_one())
 
         stmt = (
-            sa.select(telemetry_observations_table)
+            _select_observations_with_raw_decision()
             .where(*filters)
             .order_by(
                 telemetry_observations_table.c.created_at.desc(),
@@ -398,7 +398,7 @@ class TelemetryStore:
         conn: AsyncConnection,
         decision_id: int,
     ) -> DecisionDetailRecord | None:
-        stmt = sa.select(telemetry_observations_table).where(
+        stmt = _select_observations_with_raw_decision().where(
             telemetry_observations_table.c.id == decision_id,
             _decision_not_null_clause(telemetry_observations_table.c.decision),
         )
@@ -447,6 +447,20 @@ class TelemetryStore:
             deleted += res2.rowcount
 
         return deleted
+
+
+def _select_observations_with_raw_decision() -> sa.Select[Any]:
+    """Select observations with ``decision`` left as raw SQLite text.
+
+    Selecting the SQLAlchemy ``JSON`` column directly runs its JSON result
+    processor, which raises ``JSONDecodeError`` on malformed legacy rows before
+    :func:`_normalize_decision` can turn them into ``legacy: true, decision:
+    null``. Casting to text keeps the tolerant normalization in charge.
+    """
+    t = telemetry_observations_table
+    columns: list[Any] = [column for column in t.c if column.name != "decision"]
+    columns.append(sa.cast(t.c.decision, sa.Text).label("decision"))
+    return sa.select(*columns)
 
 
 _WINDOW_SECONDS: dict[str, int | None] = {

@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse
 from fastapi.templating import Jinja2Templates
 from jinja2 import Environment, FileSystemLoader
@@ -73,3 +73,15 @@ async def decisions_page(request: Request) -> HTMLResponse:
 @ui_router.get("/audit", response_class=HTMLResponse, include_in_schema=False)
 async def audit_page(request: Request) -> HTMLResponse:
     return _render_shell(request, "audit.html", "audit")
+
+
+@ui_router.get("/{path:path}", response_class=HTMLResponse, include_in_schema=False)
+async def admin_shell_catchall(request: Request, path: str) -> HTMLResponse:
+    """Return the content-free shell for any non-asset HTML navigation path.
+
+    ``/admin/v1/*`` is JSON-only: an unknown Admin API route must stay a JSON
+    404 rather than falling through to the shell.
+    """
+    if path == "v1" or path.startswith("v1/"):
+        raise HTTPException(status_code=404, detail="Not Found")
+    return _render_shell(request, "overview.html", "overview")

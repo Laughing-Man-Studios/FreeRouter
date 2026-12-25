@@ -348,8 +348,10 @@ label {
   border: 1px solid var(--border);
   border-radius: var(--radius);
   padding: 1.25rem;
-  max-width: 520px;
+  max-width: 760px;
   width: 100%;
+  max-height: 90vh;
+  overflow-y: auto;
   box-shadow: var(--shadow);
 }
 
@@ -388,9 +390,40 @@ label {
   overflow: hidden;
 }
 
-.chart-bar-fill {
-  height: 100%;
+.chart-progress,
+progress.gauge {
+  width: 100%;
+  height: 12px;
+  border: 0;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--surface-alt);
+  accent-color: var(--accent);
+  appearance: none;
+}
+
+.chart-progress::-webkit-progress-bar,
+progress.gauge::-webkit-progress-bar {
+  background: var(--surface-alt);
+  border-radius: 999px;
+}
+
+.chart-progress::-webkit-progress-value,
+progress.gauge::-webkit-progress-value {
   background: var(--accent);
+  border-radius: 999px;
+}
+
+.chart-progress::-moz-progress-bar,
+progress.gauge::-moz-progress-bar {
+  background: var(--accent);
+  border-radius: 999px;
+}
+
+.quota-dim,
+.quota-dim-editor,
+.capability-row {
+  margin-bottom: 0.65rem;
 }
 
 .pre-box {

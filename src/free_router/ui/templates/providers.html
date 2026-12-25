@@ -15,9 +15,44 @@
 </section>
 
 <section class="card" id="templates-section">
-  <h2>Provider Templates &amp; Health Checks</h2>
+  <h2>Provider Template Catalog</h2>
   <div id="templates-status" class="muted">Loading catalog status...</div>
   <div class="table-wrap" id="templates-table"></div>
+</section>
+
+<section class="card" id="health-check-panel">
+  <h2>Health Check Panel</h2>
+  <p class="muted">
+    Enabling a disabled or newly registered provider requires a passing health check in this
+    process. Checks never enable a provider automatically and results are lost on restart.
+  </p>
+  <form id="health-check-form">
+    <div class="form-row">
+      <div>
+        <label for="health-provider">Provider</label>
+        <input id="health-provider" type="text" required placeholder="provider name">
+      </div>
+      <div>
+        <label for="health-model-id">Model ID (required for completion checks)</label>
+        <input id="health-model-id" type="text">
+      </div>
+      <div>
+        <label for="health-key-alias">Key Alias (optional)</label>
+        <input id="health-key-alias" type="text" placeholder="first enabled alias">
+      </div>
+    </div>
+    <div class="inline-actions">
+      <label><input id="health-models-list" type="checkbox"> Models List</label>
+      <label><input id="health-completion" type="checkbox" checked> Completion</label>
+      <label><input id="health-streaming" type="checkbox"> Streaming</label>
+      <label><input id="health-tools" type="checkbox"> Tools</label>
+      <label><input id="health-bypass-cooldown" type="checkbox"> Bypass Cooldown</label>
+    </div>
+    <div class="inline-actions">
+      <button type="submit" class="primary">Run Health Check</button>
+    </div>
+  </form>
+  <div id="health-check-result"></div>
 </section>
 
 <section class="card">

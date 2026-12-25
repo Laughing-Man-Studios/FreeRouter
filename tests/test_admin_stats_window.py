@@ -98,3 +98,60 @@ models:
         w24h = client.get("/admin/v1/stats?window=24h", headers=AUTH)
         assert w24h.status_code == 200
         assert w24h.json()["summary"]["total_requests"] == 4
+
+
+async def test_stats_all_7d_30d_windows_and_invalid_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Extended windows select the right samples and reject unknown values."""
+    db_path = tmp_path / "stats-windows.db"
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(
+        """
+models:
+  - id: google/gemini-test
+    provider: google
+    provider_id: gemini-test
+    capabilities:
+      context_window: {value: 32000, provenance: published, source: "https://example.com"}
+      supports_streaming: {value: true, provenance: published, source: "https://example.com"}
+      supports_tools: {value: true, provenance: published, source: "https://example.com"}
+      supports_vision: {value: false, provenance: published, source: "https://example.com"}
+      supports_json_schema: {value: true, provenance: published, source: "https://example.com"}
+    routing: {quality: 80, latency_ms: 400}
+    key_aliases: [primary]
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("ROUTER_DB_PATH", str(db_path))
+    monkeypatch.setenv("ROUTER_CONFIG_PATH", str(cfg_path))
+    monkeypatch.setenv("ROUTER_ADMIN_TOKEN", ADMIN_TOKEN)
+    monkeypatch.setenv("GOOGLE_KEY_PRIMARY", "fake-google-key")
+
+    engine = await init_db_engine(db_path)
+    store = TelemetryStore(engine)
+    now = datetime.now(UTC)
+    for days_ago, lat in ((2, 100.0), (10, 200.0), (40, 300.0)):
+        await store.record_observation(
+            Observation(
+                provider="google",
+                model_id="gemini-test",
+                outcome=Outcome.SUCCESS,
+                recorded_at=now - timedelta(days=days_ago),
+                latency_ms=lat,
+            )
+        )
+    await engine.dispose()
+
+    with TestClient(create_app()) as client:
+        expected = {"7d": 1, "30d": 2, "all": 3}
+        for window, count in expected.items():
+            response = client.get(f"/admin/v1/stats?window={window}", headers=AUTH)
+            assert response.status_code == 200, (window, response.text)
+            summary = response.json()["summary"]
+            assert summary["total_requests"] == count, window
+
+        for bad_window in ("5m", "year", ""):
+            response = client.get(f"/admin/v1/stats?window={bad_window}", headers=AUTH)
+            assert response.status_code == 422, (bad_window, response.text)
+            assert response.json()["error"]["code"] == "validation_error"

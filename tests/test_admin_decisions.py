@@ -2,19 +2,61 @@
 
 from __future__ import annotations
 
+import json
+import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import httpx
+import pytest
+import respx
 from fastapi.testclient import TestClient
 
 from free_router.api.main import create_app
 from free_router.core.logging import is_valid_request_id, normalize_request_id
 from free_router.core.telemetry import Observation, Outcome
 from free_router.db.engine import init_db_engine
+from free_router.providers.google.adapter import GOOGLE_API_BASE
 from free_router.telemetry.persistence import TelemetryStore
 
 ADMIN_TOKEN = "test-admin-token-decisions-123456"
 AUTH = {"Authorization": f"Bearer {ADMIN_TOKEN}"}
+GENERATE_URL = f"{GOOGLE_API_BASE}/v1beta/models/gemini-3.5-flash-lite:generateContent"
+
+TELEMETRY_CONFIG = """
+routing:
+  weights: {quality: 0.6, tool_support: 0.3, latency: 0.1}
+  latency_ceiling_ms: 5000
+telemetry:
+  half_life_seconds: 3600
+  min_samples: 5
+  reliability_floor: 0.5
+  retention_days: 30
+  max_observations: 10000
+models:
+  - id: google/gemini-3.5-flash-lite
+    provider: google
+    provider_id: gemini-3.5-flash-lite
+    capabilities:
+      context_window: {value: 32000, provenance: published, source: "https://example.com"}
+      supports_streaming: {value: true, provenance: published, source: "https://example.com"}
+      supports_tools: {value: true, provenance: published, source: "https://example.com"}
+      supports_vision: {value: false, provenance: published, source: "https://example.com"}
+      supports_json_schema: {value: true, provenance: published, source: "https://example.com"}
+    routing: {quality: 80, latency_ms: 400}
+    key_aliases: [primary]
+"""
+
+GEMINI_BODY = {
+    "candidates": [
+        {
+            "content": {"parts": [{"text": "ok"}], "role": "model"},
+            "finishReason": "STOP",
+            "index": 0,
+        }
+    ],
+    "usageMetadata": {"promptTokenCount": 2, "candidatesTokenCount": 1, "totalTokenCount": 3},
+}
 
 
 def test_request_id_validation_and_normalization() -> None:
@@ -31,11 +73,8 @@ def test_request_id_validation_and_normalization() -> None:
 
 
 async def test_decisions_list_detail_filters_and_legacy(
-    tmp_path: Path, monkeypatch: object
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import pytest
-
-    assert isinstance(monkeypatch, pytest.MonkeyPatch)
     db_path = tmp_path / "decisions.db"
     cfg_path = tmp_path / "config.yaml"
     cfg_path.write_text(
@@ -187,3 +226,122 @@ routing:
             ).status_code
             == 422
         )
+
+
+async def test_decisions_tolerate_malformed_and_non_object_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Malformed legacy decision text must not raise a JSON decode 500."""
+    db_path = tmp_path / "malformed.db"
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(TELEMETRY_CONFIG, encoding="utf-8")
+    monkeypatch.setenv("ROUTER_DB_PATH", str(db_path))
+    monkeypatch.setenv("ROUTER_CONFIG_PATH", str(cfg_path))
+    monkeypatch.setenv("ROUTER_ADMIN_TOKEN", ADMIN_TOKEN)
+    monkeypatch.setenv("GOOGLE_KEY_PRIMARY", "fake-google-key")
+
+    engine = await init_db_engine(db_path)
+    await engine.dispose()
+
+    now = datetime.now(UTC)
+    conn = sqlite3.connect(db_path)
+    try:
+        rows = [
+            ("req-bad-json", now.isoformat(), "{bad json"),
+            ("req-array-json", (now - timedelta(seconds=1)).isoformat(), "[1,2]"),
+        ]
+        conn.executemany(
+            """
+            INSERT INTO telemetry_observations (
+                request_id, created_at, provider, model_id, outcome, http_status,
+                latency_ms, ttfb_ms, tool_requested, tool_valid,
+                structured_requested, structured_valid, reserved_tokens,
+                actual_tokens, decision
+            ) VALUES (?, ?, 'google', 'gemini-test', 'success', 200, 10.0, NULL,
+                      0, NULL, 0, NULL, 5, 5, ?)
+            """,
+            rows,
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    with TestClient(create_app()) as client:
+        listed = client.get("/admin/v1/decisions", headers=AUTH)
+        assert listed.status_code == 200, listed.text
+        body = listed.json()
+        assert body["total"] == 2
+        assert [item["request_id"] for item in body["items"]] == [
+            "req-bad-json",
+            "req-array-json",
+        ]
+        for item in body["items"]:
+            assert item["legacy"] is True
+            assert item["selected"] is None
+            assert item["score"] is None
+            assert item["excluded_count"] is None
+
+            detail = client.get(f"/admin/v1/decisions/{item['id']}", headers=AUTH)
+            assert detail.status_code == 200, detail.text
+            detail_body = detail.json()
+            assert detail_body["legacy"] is True
+            assert detail_body["decision"] is None
+
+        # The selected-model SQL expression must also stay tolerant of bad JSON.
+        filtered = client.get("/admin/v1/decisions?model=anything", headers=AUTH)
+        assert filtered.status_code == 200
+        assert filtered.json()["total"] == 0
+
+
+@respx.mock
+def test_request_id_is_echoed_normalized_and_persisted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Inbound X-Request-ID reaches the response header and stored observation."""
+    db_path = tmp_path / "request-id.db"
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(TELEMETRY_CONFIG, encoding="utf-8")
+    monkeypatch.setenv("ROUTER_DB_PATH", str(db_path))
+    monkeypatch.setenv("ROUTER_CONFIG_PATH", str(cfg_path))
+    monkeypatch.setenv("ROUTER_ADMIN_TOKEN", ADMIN_TOKEN)
+    monkeypatch.setenv("GOOGLE_KEY_PRIMARY", "fake-google-key")
+
+    respx.post(GENERATE_URL).mock(return_value=httpx.Response(200, json=GEMINI_BODY))
+    payload = {
+        "model": "free",
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+
+    with TestClient(create_app()) as client:
+        valid = client.post(
+            "/v1/chat/completions",
+            json=payload,
+            headers={"X-Request-ID": "trace-ok-1"},
+        )
+        assert valid.status_code == 200, valid.text
+        assert valid.headers["X-Request-ID"] == "trace-ok-1"
+
+        invalid = client.post(
+            "/v1/chat/completions",
+            json=payload,
+            headers={"X-Request-ID": "bad/request-id"},
+        )
+        assert invalid.status_code == 200, invalid.text
+        normalized = invalid.headers["X-Request-ID"]
+        assert normalized != "bad/request-id"
+        assert len(normalized) == 32
+        assert is_valid_request_id(normalized)
+
+    conn = sqlite3.connect(db_path)
+    try:
+        rows = conn.execute(
+            "SELECT request_id, decision FROM telemetry_observations ORDER BY id"
+        ).fetchall()
+    finally:
+        conn.close()
+
+    assert [row[0] for row in rows] == ["trace-ok-1", normalized]
+    for _, raw_decision in rows:
+        decision = json.loads(raw_decision)
+        assert decision["requested"] == "free"
+        assert decision["selected"] == "google/gemini-3.5-flash-lite"
