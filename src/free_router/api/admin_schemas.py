@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
 
 from free_router.core.config import Capabilities, RoutingPrior, RoutingWeights
 from free_router.quota.dimensions import QuotaDimension
@@ -23,6 +23,9 @@ __all__ = [
     "AuditPruneResponse",
     "CapabilitiesUpdateRequest",
     "CooldownPolicyUpdateRequest",
+    "DecisionDetailResponse",
+    "DecisionListResponse",
+    "DecisionSummaryResponse",
     "KeyRingRotateRequest",
     "KeyRingRotateResponse",
     "KeyRingStatusResponse",
@@ -40,6 +43,9 @@ __all__ = [
     "QuotaPolicyUpdateRequest",
     "RoutingFallbacksResponse",
     "RoutingFallbacksUpdateRequest",
+    "RoutingPreviewRequest",
+    "RoutingPreviewRequirements",
+    "RoutingPreviewResponse",
     "RoutingWeightsResponse",
     "RoutingWeightsUpdateRequest",
 ]
@@ -264,3 +270,81 @@ class AuditPruneRequest(_Request):
 class AuditPruneResponse(_Response):
     pruned_count: int
     retention_days: int
+
+
+class DecisionSummaryResponse(_Response):
+    id: int
+    request_id: str | None
+    created_at: str
+    provider: str
+    model_id: str
+    outcome: str
+    http_status: int | None
+    latency_ms: float | None
+    ttfb_ms: float | None
+    reserved_tokens: int | None
+    actual_tokens: int | None
+    selected: str | None
+    score: float | None
+    excluded_count: int | None
+    legacy: bool
+
+
+class DecisionListResponse(_Response):
+    items: list[DecisionSummaryResponse]
+    total: int
+    limit: int
+    offset: int
+    next_offset: int | None
+
+
+class DecisionDetailResponse(DecisionSummaryResponse):
+    tool_requested: bool
+    tool_valid: bool | None
+    structured_requested: bool
+    structured_valid: bool | None
+    decision: dict[str, Any] | None
+
+
+class RoutingPreviewRequirements(_Request):
+    input_tokens: int = Field(default=0, ge=0)
+    reserved_output: int | None = Field(default=None, ge=0)
+    requires_tools: bool = False
+    requires_vision: bool = False
+    requires_json_schema: bool = False
+    requires_streaming: bool = False
+
+
+class RoutingPreviewRequest(_Request):
+    weights: RoutingWeights | None = None
+    latency_ceiling_ms: int | None = Field(default=None, gt=0)
+    requirements: RoutingPreviewRequirements = Field(default_factory=RoutingPreviewRequirements)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _require_complete_weights(cls, data: Any) -> Any:
+        if isinstance(data, dict) and data.get("weights") is not None:
+            weights = data["weights"]
+            if isinstance(weights, dict):
+                required = {"quality", "tool_support", "latency"}
+                missing = required - set(weights.keys())
+                if missing:
+                    raise ValueError(
+                        "weights must include all dimensions: quality, tool_support, latency."
+                    )
+        return data
+
+
+class RoutingPreviewResponse(_Response):
+    revision: int
+    routing_enabled: bool
+    weights: dict[str, float]
+    normalized_weights: dict[str, float]
+    latency_ceiling_ms: int
+    requirements: dict[str, Any]
+    selected: str | None
+    score: float | None
+    contributions: dict[str, float] | None
+    estimates: dict[str, Any]
+    candidates: list[dict[str, Any]]
+    excluded: list[dict[str, Any]]

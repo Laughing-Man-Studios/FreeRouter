@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import asdict
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import JSONResponse
@@ -25,11 +25,14 @@ from free_router.api.admin_schemas import (
     ProviderUpdateRequest,
     QuotaPolicyUpdateRequest,
     RoutingFallbacksUpdateRequest,
+    RoutingPreviewRequest,
     RoutingWeightsUpdateRequest,
 )
 from free_router.core.admin import AdminService, AdminValidationError, _format_pydantic_error
 from free_router.core.config import ModelConfig, QuotaConfig
-from free_router.storage.models import AuditOutcome, AuditQuery
+from free_router.core.logging import is_valid_request_id
+from free_router.core.telemetry import Outcome
+from free_router.storage.models import AuditOutcome, AuditQuery, DecisionQuery
 
 __all__ = ["admin_router"]
 
@@ -375,8 +378,36 @@ async def update_routing_fallbacks(
     )
 
 
+@admin_router.post("/routing/preview")
+async def preview_routing(body: RoutingPreviewRequest, request: Request) -> dict[str, Any]:
+    revision, preview = await _service(request).preview_routing(
+        weights=body.weights,
+        latency_ceiling_ms=body.latency_ceiling_ms,
+        input_tokens=body.requirements.input_tokens,
+        reserved_output=body.requirements.reserved_output,
+        requires_tools=body.requirements.requires_tools,
+        requires_vision=body.requirements.requires_vision,
+        requires_json_schema=body.requirements.requires_json_schema,
+        requires_streaming=body.requirements.requires_streaming,
+    )
+    return {
+        "revision": revision,
+        "routing_enabled": True,
+        "weights": preview.weights.model_dump(mode="json"),
+        "normalized_weights": preview.normalized_weights,
+        "latency_ceiling_ms": preview.latency_ceiling_ms,
+        "requirements": preview.requirements.model_dump(mode="json"),
+        "selected": preview.selected,
+        "score": preview.score,
+        "contributions": preview.contributions,
+        "estimates": preview.estimates.model_dump(mode="json"),
+        "candidates": [c.model_dump(mode="json") for c in preview.candidates],
+        "excluded": [e.model_dump(mode="json") for e in preview.excluded],
+    }
+
+
 # ---------------------------------------------------------------------------
-# Status, health, statistics
+# Status, health, statistics, decisions
 # ---------------------------------------------------------------------------
 
 
@@ -395,12 +426,79 @@ async def get_admin_health(request: Request) -> JSONResponse:
 
 
 @admin_router.get("/stats")
-async def get_statistics(request: Request) -> dict[str, Any]:
-    summary, aggregates = await _service(request).get_statistics()
+async def get_statistics(
+    request: Request,
+    window: Literal["1h", "24h", "7d", "30d", "all"] | None = Query(default=None),
+) -> dict[str, Any]:
+    service = _service(request)
+    if window is None:
+        summary, aggregates = await service.get_statistics()
+        return {
+            "summary": asdict(summary),
+            "models": [asdict(item) for item in aggregates],
+        }
+    windowed, aggregates = await service.get_windowed_statistics(window)
     return {
-        "summary": asdict(summary),
+        "summary": asdict(windowed),
         "models": [asdict(item) for item in aggregates],
     }
+
+
+def _is_tz_aware(value: datetime) -> bool:
+    return value.tzinfo is not None and value.utcoffset() is not None
+
+
+@admin_router.get("/decisions")
+async def list_decisions(
+    request: Request,
+    request_id: str | None = None,
+    model: str | None = None,
+    provider: str | None = None,
+    outcome: Outcome | None = None,
+    since: datetime | None = None,
+    until: datetime | None = None,
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+) -> dict[str, Any]:
+    if request_id is not None and not is_valid_request_id(request_id):
+        raise AdminValidationError("Invalid request_id filter format.", code="invalid_request_id")
+    if since is not None and not _is_tz_aware(since):
+        raise AdminValidationError(
+            "Query parameter 'since' must be timezone-aware.", code="invalid_time_range"
+        )
+    if until is not None and not _is_tz_aware(until):
+        raise AdminValidationError(
+            "Query parameter 'until' must be timezone-aware.", code="invalid_time_range"
+        )
+    if since is not None and until is not None and since > until:
+        raise AdminValidationError(
+            "Query parameter 'since' must not be after 'until'.", code="invalid_time_range"
+        )
+    query = DecisionQuery(
+        request_id=request_id,
+        model=model,
+        provider=provider,
+        outcome=outcome.value if outcome is not None else None,
+        since=since,
+        until=until,
+        limit=limit,
+        offset=offset,
+    )
+    items, total = await _service(request).list_decisions(query)
+    next_offset = offset + limit if offset + len(items) < total else None
+    return {
+        "items": [asdict(item) for item in items],
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "next_offset": next_offset,
+    }
+
+
+@admin_router.get("/decisions/{decision_id}")
+async def get_decision(decision_id: int, request: Request) -> dict[str, Any]:
+    record = await _service(request).get_decision(decision_id)
+    return asdict(record)
 
 
 # ---------------------------------------------------------------------------

@@ -18,6 +18,10 @@ __all__ = [
     "AuditEventRecord",
     "AuditOutcome",
     "AuditQuery",
+    "DecisionDetailRecord",
+    "DecisionQuery",
+    "DecisionSummaryRecord",
+    "LatencySummary",
     "ManagedConfigRecord",
     "ManagedResourceType",
     "ModelMetricsAggregate",
@@ -26,6 +30,8 @@ __all__ = [
     "ProviderKeyMetadata",
     "ReencryptedEnvelope",
     "StorageHealth",
+    "TokenEstimationSummary",
+    "WindowedStatsSummary",
 ]
 
 
@@ -207,6 +213,104 @@ class ObservationSummary:
     by_provider: dict[str, int]
     by_model: dict[str, int]
     avg_latency_ms: float | None
+
+
+@dataclass(frozen=True, slots=True)
+class LatencySummary:
+    """Latency distribution summary using linear interpolation for percentiles."""
+
+    avg_ms: float | None
+    p50_ms: float | None
+    p95_ms: float | None
+    samples: int
+
+
+@dataclass(frozen=True, slots=True)
+class TokenEstimationSummary:
+    """Quota reservation-vs-actual token estimation error summary."""
+
+    avg_error_ratio: float | None
+    samples: int
+    mean_reserved_tokens: float | None
+    mean_actual_tokens: float | None
+
+
+@dataclass(frozen=True, slots=True)
+class WindowedStatsSummary:
+    """Time-windowed single-user operational statistics (metadata-only)."""
+
+    window: str
+    window_seconds: int | None
+    since: str | None
+    until: str
+    total_requests: int
+    requests_per_minute: float | None
+    by_outcome: dict[str, int]
+    by_provider: dict[str, int]
+    by_model: dict[str, int]
+    latency: LatencySummary
+    token_estimation: TokenEstimationSummary
+
+
+@dataclass(frozen=True, slots=True)
+class DecisionQuery:
+    """Filter and pagination parameters for listing routing decisions."""
+
+    request_id: str | None = None
+    model: str | None = None
+    provider: str | None = None
+    outcome: str | None = None
+    since: datetime | None = None
+    until: datetime | None = None
+    limit: int = 50
+    offset: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class DecisionSummaryRecord:
+    """Summary projection of one persisted ``free`` routing decision."""
+
+    id: int
+    request_id: str | None
+    created_at: str
+    provider: str
+    model_id: str
+    outcome: str
+    http_status: int | None
+    latency_ms: float | None
+    ttfb_ms: float | None
+    reserved_tokens: int | None
+    actual_tokens: int | None
+    selected: str | None
+    score: float | None
+    excluded_count: int | None
+    legacy: bool
+
+
+@dataclass(frozen=True, slots=True)
+class DecisionDetailRecord:
+    """Full metadata-only detail projection of one ``free`` routing decision."""
+
+    id: int
+    request_id: str | None
+    created_at: str
+    provider: str
+    model_id: str
+    outcome: str
+    http_status: int | None
+    latency_ms: float | None
+    ttfb_ms: float | None
+    reserved_tokens: int | None
+    actual_tokens: int | None
+    selected: str | None
+    score: float | None
+    excluded_count: int | None
+    legacy: bool
+    tool_requested: bool
+    tool_valid: bool | None
+    structured_requested: bool
+    structured_valid: bool | None
+    decision: dict[str, Any] | None
 
 
 @dataclass(frozen=True, slots=True)

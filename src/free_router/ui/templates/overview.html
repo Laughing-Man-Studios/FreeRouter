@@ -1,0 +1,43 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="section-header">
+  <h1>Overview &amp; Analytics</h1>
+  <div class="inline-actions">
+    <label for="stats-window">Window</label>
+    <select id="stats-window">
+      <option value="1h">1h</option>
+      <option value="24h" selected>24h</option>
+      <option value="7d">7d</option>
+      <option value="30d">30d</option>
+      <option value="all">all</option>
+    </select>
+    <button id="overview-refresh" type="button">Refresh</button>
+  </div>
+</div>
+
+<div id="overview-cards" class="grid"></div>
+
+<section class="card">
+  <h2>Provider Status</h2>
+  <div class="table-wrap" id="overview-providers"></div>
+</section>
+
+<section class="card">
+  <h2>Request Analytics</h2>
+  <div id="analytics-summary" class="grid"></div>
+  <h3>Outcomes</h3>
+  <div id="analytics-outcomes"></div>
+  <h3>Per-Model EWMA Aggregates</h3>
+  <div class="table-wrap" id="analytics-models"></div>
+</section>
+
+<section class="card">
+  <h2>Quota Headroom</h2>
+  <div id="overview-quotas"></div>
+</section>
+
+<section class="card">
+  <h2>Active Cooldowns &amp; Context Breakers</h2>
+  <div id="overview-cooldowns"></div>
+</section>
+{% endblock %}

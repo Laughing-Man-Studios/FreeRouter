@@ -218,6 +218,7 @@ class Dispatcher:
         reserved_tokens: int | None,
         actual_tokens: int | None,
         decision: dict[str, Any] | None,
+        request_id: str | None = None,
     ) -> None:
         """Enqueue one terminal telemetry observation.
 
@@ -226,6 +227,7 @@ class Dispatcher:
         """
         if self._telemetry is None:
             return
+        from free_router.core.logging import current_context
         from free_router.core.telemetry import (
             Observation,
             check_structural_validity,
@@ -246,6 +248,7 @@ class Dispatcher:
                 structured_requested=structured_requested,
             )
 
+            resolved_request_id = request_id or current_context().get("request_id")
             self._telemetry.observe(
                 Observation(
                     provider=provider,
@@ -260,6 +263,9 @@ class Dispatcher:
                     reserved_tokens=reserved_tokens,
                     actual_tokens=actual_tokens,
                     decision=decision,
+                    request_id=resolved_request_id
+                    if isinstance(resolved_request_id, str)
+                    else None,
                 )
             )
         except Exception:
@@ -273,6 +279,7 @@ class Dispatcher:
         provider: str,
         model_id: str,
         decision: dict[str, Any] | None = None,
+        request_id: str | None = None,
     ) -> DispatchOutcome:
         """Dispatch one request, retrying transient faults and failing over keys.
 
@@ -473,6 +480,7 @@ class Dispatcher:
                     reserved_tokens=estimated,
                     actual_tokens=actual_tok,
                     decision=decision,
+                    request_id=request_id,
                 )
                 return DispatchOutcome(
                     response=response,
@@ -511,6 +519,7 @@ class Dispatcher:
                     reserved_tokens=estimated,
                     actual_tokens=None,
                     decision=decision,
+                    request_id=request_id,
                 )
             raise
 

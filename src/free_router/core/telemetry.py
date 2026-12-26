@@ -68,6 +68,8 @@ class DecisionCandidateSnapshot:
     model: str
     components: dict[str, float]
     score: float
+    contributions: dict[str, float] | None = None
+    observed: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,6 +79,11 @@ class DecisionSnapshot:
     weights: dict[str, float]
     candidates: list[DecisionCandidateSnapshot]
     selected: str
+    requested: str | None = None
+    score: float | None = None
+    contributions: dict[str, float] | None = None
+    estimates: dict[str, Any] | None = None
+    excluded: list[dict[str, Any]] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Render JSON-serializable dictionary."""
@@ -118,6 +125,7 @@ class Observation:
     reserved_tokens: int | None = None
     actual_tokens: int | None = None
     decision: dict[str, Any] | None = None
+    request_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
