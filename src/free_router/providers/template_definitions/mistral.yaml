@@ -1,0 +1,13 @@
+name: mistral
+display_name: Mistral AI
+protocol: custom
+status: active
+compliance:
+  tos_url: https://mistral.ai/terms/
+  tos_reviewed_at: "2026-10-12"
+  pooling_policy: permitted
+  min_request_interval_ms: 0
+  notes: >-
+    Built-in custom Python adapter (MistralAdapter). Reference metadata only;
+    not registrable through POST /admin/v1/providers. Key cap enforced in code
+    (_KEY_CAPS["mistral"] = None).

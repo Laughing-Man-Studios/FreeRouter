@@ -39,6 +39,7 @@ class ManagedResourceType(StrEnum):
     """Resource categories persisted in ``managed_configs``."""
 
     PROVIDER = "provider"
+    PROVIDER_TEMPLATE = "provider_template"
     MODEL = "model"
     ROUTING_POLICY = "routing_policy"
     QUOTA_POLICY = "quota_policy"

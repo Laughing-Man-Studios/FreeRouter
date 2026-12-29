@@ -69,7 +69,9 @@ from free_router.keys.errors import (
     ManagedKeyNotFoundError,
 )
 from free_router.keys.manager import KeyManager, KeyRef, KeySelection
-from free_router.providers.base import build_adapter
+from free_router.providers.base import ProviderRegistry, build_adapter
+from free_router.providers.pacing import ProviderPacer
+from free_router.providers.templates import BUILTIN_CUSTOM_PROVIDERS
 from free_router.quota.breaker import ContextBreaker
 from free_router.quota.cooldown import CooldownManager
 from free_router.quota.estimation import estimate_input_tokens
@@ -155,6 +157,8 @@ class Dispatcher:
         attempt_budget_seconds: float = 10.0,
         backoff_seconds: float = 0.2,
         telemetry: TelemetryRecorder | None = None,
+        provider_registry: ProviderRegistry | None = None,
+        pacer: ProviderPacer | None = None,
     ) -> None:
         """Wire the dispatcher's collaborators.
 
@@ -180,6 +184,8 @@ class Dispatcher:
         self._attempt_budget = attempt_budget_seconds
         self._backoff = backoff_seconds
         self._telemetry = telemetry
+        self._provider_registry = provider_registry
+        self._pacer = pacer
 
     @property
     def quota(self) -> QuotaTracker:
@@ -205,6 +211,16 @@ class Dispatcher:
     def telemetry(self) -> TelemetryRecorder | None:
         """The telemetry recorder, or ``None`` when telemetry is disabled."""
         return self._telemetry
+
+    @property
+    def provider_registry(self) -> ProviderRegistry | None:
+        """The immutable provider registry for this snapshot."""
+        return self._provider_registry
+
+    @property
+    def pacer(self) -> ProviderPacer | None:
+        """The shared per-provider pacer."""
+        return self._pacer
 
     def _observe(
         self,
@@ -348,7 +364,15 @@ class Dispatcher:
 
                 dispatched = True
                 try:
-                    adapter = build_adapter(provider, self._http_client)
+                    if provider in BUILTIN_CUSTOM_PROVIDERS:
+                        adapter = build_adapter(provider, self._http_client)
+                    else:
+                        adapter = build_adapter(
+                            provider,
+                            self._http_client,
+                            registry=self._provider_registry,
+                            pacer=self._pacer,
+                        )
                     response = await adapter.chat_completion(request, model_id, key)
                 except ProviderRateLimitError as exc:
                     # The request was sent, so its quota is spent regardless.

@@ -15,6 +15,7 @@ from free_router.api.admin_schemas import (
     AuditPruneRequest,
     CapabilitiesUpdateRequest,
     CooldownPolicyUpdateRequest,
+    HealthCheckRequest,
     KeyRingRotateRequest,
     ModelCooldownUpdateRequest,
     ModelQuotaUpdateRequest,
@@ -22,6 +23,7 @@ from free_router.api.admin_schemas import (
     ProviderKeyCreateRequest,
     ProviderKeyRotateSecretRequest,
     ProviderKeyStatusRequest,
+    ProviderRegisterRequest,
     ProviderUpdateRequest,
     QuotaPolicyUpdateRequest,
     RoutingFallbacksUpdateRequest,
@@ -56,6 +58,43 @@ def _correlation(request: Request) -> str:
 # ---------------------------------------------------------------------------
 # Providers
 # ---------------------------------------------------------------------------
+
+
+@admin_router.get("/provider-templates")
+async def list_provider_templates(request: Request) -> dict[str, Any]:
+    return await _service(request).list_provider_templates()
+
+
+@admin_router.get("/provider-templates/{name}")
+async def get_provider_template(name: str, request: Request) -> dict[str, Any]:
+    return await _service(request).get_provider_template(name)
+
+
+@admin_router.post("/providers")
+async def register_provider(body: ProviderRegisterRequest, request: Request) -> dict[str, Any]:
+    expected = resolve_expected_revision(request.headers.get("if-match"), body.expected_revision)
+    return await _service(request).register_provider_from_template(
+        body.template,
+        expected_revision=expected,
+        correlation_id=_correlation(request),
+    )
+
+
+@admin_router.post("/providers/{provider}/health-check")
+async def provider_health_check(
+    provider: str, body: HealthCheckRequest, request: Request
+) -> dict[str, Any]:
+    return await _service(request).run_provider_health_check(
+        provider,
+        model_id=body.model_id,
+        key_alias=body.key_alias,
+        check_models_list=body.check_models_list,
+        check_completion=body.check_completion,
+        check_streaming=body.check_streaming,
+        check_tools=body.check_tools,
+        bypass_cooldown=body.bypass_cooldown,
+        correlation_id=_correlation(request),
+    )
 
 
 @admin_router.get("/providers")

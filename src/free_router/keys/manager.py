@@ -285,6 +285,16 @@ class KeyManager:
             return ()
         return tuple(key.alias for key in pool.keys)
 
+    def lookup_key(self, provider: str, model_id: str, alias: str) -> KeyDescriptor | None:
+        """Return the :class:`KeyDescriptor` for ``(provider, model_id, alias)`` if present."""
+        pool = self._pools.get((provider, model_id))
+        if pool is None:
+            return None
+        for key in pool.keys:
+            if key.alias == alias:
+                return key.to_descriptor()
+        return None
+
     def is_suspended(self, provider: str, model_id: str, alias: str) -> bool:
         """True when a credential has been taken out of rotation."""
         pool = self._pools.get((provider, model_id))

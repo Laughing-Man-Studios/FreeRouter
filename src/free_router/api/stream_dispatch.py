@@ -64,6 +64,7 @@ from free_router.core.telemetry import (
 )
 from free_router.keys.manager import KeyRef
 from free_router.providers.base import build_adapter
+from free_router.providers.templates import BUILTIN_CUSTOM_PROVIDERS
 from free_router.quota.estimation import estimate_input_tokens
 from free_router.quota.tracker import Reservation
 
@@ -131,7 +132,15 @@ async def start_stream(
             nothing can be delivered.
     """
     estimate = estimate_input_tokens(request)
-    adapter = build_adapter(provider, http_client)
+    if provider in BUILTIN_CUSTOM_PROVIDERS:
+        adapter = build_adapter(provider, http_client)
+    else:
+        adapter = build_adapter(
+            provider,
+            http_client,
+            registry=dispatcher.provider_registry,
+            pacer=dispatcher.pacer,
+        )
 
     if not adapter.supports_streaming:
         # A capability refusal, not a provider fault: nothing is sent, and

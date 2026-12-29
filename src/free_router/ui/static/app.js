@@ -966,18 +966,23 @@
       const templates = tplResp.templates || [];
       const tRows = templates.map(function (raw) {
         const t = typeof raw === "string" ? { name: raw } : raw;
+        const registerBtn = el("button", {
+          type: "button",
+          className: t.registrable === false ? "" : "primary",
+          text: t.registrable === false ? "Reference only" : "Register / Re-register",
+          onClick: function () {
+            if (t.registrable === false) return;
+            registerTemplate(t.name, tplStatus);
+          },
+        });
+        if (t.registrable === false) registerBtn.disabled = true;
         const actions = el("div", { className: "inline-actions" }, [
           el("button", {
             type: "button",
             text: "Inspect",
             onClick: function () { inspectTemplate(t.name, tplStatus); },
           }),
-          el("button", {
-            type: "button",
-            className: "primary",
-            text: "Register / Re-register",
-            onClick: function () { registerTemplate(t.name, tplStatus); },
-          }),
+          registerBtn,
         ]);
         return [
           t.name,

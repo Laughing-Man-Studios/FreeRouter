@@ -80,6 +80,9 @@ from free_router.db.engine import DatabaseInitializationError, init_db_engine
 from free_router.keys.keyring import KeyRing, load_key_ring_from_env
 from free_router.keys.manager import KeyManager
 from free_router.keys.store import SecretStore
+from free_router.providers.health_check import HealthCheckState
+from free_router.providers.pacing import ProviderPacer
+from free_router.providers.templates import load_template_catalog
 from free_router.quota.breaker import ContextBreaker
 from free_router.quota.cooldown import CooldownManager
 from free_router.quota.dimensions import QuotaDimension
@@ -237,6 +240,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         await recorder.restore()
         app.state.telemetry_recorder = recorder
 
+    app.state.template_catalog = await _startup_step("config_invalid", _load_template_catalog)
+    app.state.provider_pacer = ProviderPacer()
+    app.state.health_check_state = HealthCheckState()
+
     managed_records = await _startup_step("config_invalid", lambda: _load_managed_configs(storage))
     managed_keys = await _startup_step("key_ring_invalid", lambda: _load_managed_keys(storage))
     current_revision = await _startup_step(
@@ -253,6 +260,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             quota_store=quota_store,
             http_client=app.state.http_client,
             telemetry=app.state.telemetry_recorder,
+            pacer=app.state.provider_pacer,
         ),
     )
     app.state.runtime_snapshot = initial_snapshot
@@ -274,6 +282,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         http_client=app.state.http_client,
         telemetry=app.state.telemetry_recorder,
         audit_retention_days=initial_snapshot.config.audit_retention_days,
+        template_catalog=app.state.template_catalog,
+        pacer=app.state.provider_pacer,
+        health_state=app.state.health_check_state,
     )
     secret_store.set_decrypt_failure_hook(admin_service.record_decrypt_failure)
     app.state.admin_service = admin_service
@@ -360,6 +371,11 @@ async def _load_config(*, resolve_keys: bool = True) -> Config:
     return load_config(resolve_keys=resolve_keys)
 
 
+async def _load_template_catalog() -> Any:
+    """Load packaged and optional operator provider template catalog."""
+    return load_template_catalog()
+
+
 async def _load_key_ring() -> KeyRing:
     """Load runtime master key ring from environment or mounted JSON file."""
     return load_key_ring_from_env()
@@ -415,6 +431,7 @@ async def _build_initial_snapshot(
     quota_store: QuotaRepository,
     http_client: httpx.AsyncClient,
     telemetry: TelemetryRecorder | None,
+    pacer: ProviderPacer | None = None,
 ) -> RuntimeSnapshot:
     effective, _providers = build_effective_config(base_config, managed_records)
     quota = QuotaTracker(
@@ -439,6 +456,7 @@ async def _build_initial_snapshot(
         breaker=breaker,
         http_client=http_client,
         telemetry=telemetry,
+        pacer=pacer,
     )
 
 
