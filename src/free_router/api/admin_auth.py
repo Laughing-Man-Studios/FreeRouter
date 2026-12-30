@@ -14,6 +14,7 @@ from free_router.core.admin import (
     AdminValidationError,
 )
 from free_router.core.admin_auth import AdminCredential
+from free_router.core.logging import normalize_request_id
 
 __all__ = ["require_admin_auth", "resolve_expected_revision"]
 
@@ -25,11 +26,13 @@ def _admin_service(request: Request) -> AdminService:
 
 
 def _correlation_id(request: Request) -> str:
-    value: Any = getattr(request.app.state, "request_id", None)
+    value: Any = getattr(request.state, "request_id", None)
     if isinstance(value, str) and value:
         return value
-    value = request.headers.get("X-Request-ID")
-    return str(value) if value else "unknown"
+    value = getattr(request.app.state, "request_id", None)
+    if isinstance(value, str) and value:
+        return value
+    return normalize_request_id(request.headers.get("X-Request-ID"))
 
 
 async def require_admin_auth(request: Request) -> str:

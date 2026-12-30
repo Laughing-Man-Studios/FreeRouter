@@ -53,7 +53,7 @@ from free_router.core.exceptions import (
     RouterBaseError,
     StreamingUnsupportedError,
 )
-from free_router.core.logging import log_context
+from free_router.core.logging import current_context, log_context
 from free_router.core.normalization import NormalizedChunk, NormalizedRequest, NormalizedResponse
 from free_router.core.telemetry import (
     Observation,
@@ -64,6 +64,7 @@ from free_router.core.telemetry import (
 )
 from free_router.keys.manager import KeyRef
 from free_router.providers.base import build_adapter
+from free_router.providers.templates import BUILTIN_CUSTOM_PROVIDERS
 from free_router.quota.estimation import estimate_input_tokens
 from free_router.quota.tracker import Reservation
 
@@ -102,6 +103,7 @@ async def start_stream(
     provider: str,
     model_id: str,
     decision: dict[str, Any] | None = None,
+    request_id: str | None = None,
 ) -> PreparedStream:
     """Open a streamed completion, retrying anything that happens before delivery.
 
@@ -130,7 +132,15 @@ async def start_stream(
             nothing can be delivered.
     """
     estimate = estimate_input_tokens(request)
-    adapter = build_adapter(provider, http_client)
+    if provider in BUILTIN_CUSTOM_PROVIDERS:
+        adapter = build_adapter(provider, http_client)
+    else:
+        adapter = build_adapter(
+            provider,
+            http_client,
+            registry=dispatcher.provider_registry,
+            pacer=dispatcher.pacer,
+        )
 
     if not adapter.supports_streaming:
         # A capability refusal, not a provider fault: nothing is sent, and
@@ -149,6 +159,11 @@ async def start_stream(
     loop = asyncio.get_running_loop()
     deadline = loop.time() + policy.attempt_budget_seconds
     started = time.monotonic()
+    resolved_request_id: str | None = (
+        request_id
+        if request_id is not None
+        else (ctx_id if isinstance((ctx_id := current_context().get("request_id")), str) else None)
+    )
 
     try:
         for attempt in range(1, policy.max_attempts + 1):
@@ -324,6 +339,7 @@ async def start_stream(
                 ttfb_ms=(time.monotonic() - started) * 1000.0,
                 decision=decision,
                 start_time=started,
+                request_id=resolved_request_id,
             )
 
         if last_error is not None:
@@ -349,6 +365,7 @@ async def start_stream(
                 ttfb_ms=None,
                 reserved_tokens=estimate,
                 actual_tokens=None,
+                request_id=resolved_request_id,
             )
         raise
 
@@ -367,6 +384,7 @@ def _record_observation(
     ttfb_ms: float | None,
     reserved_tokens: int | None,
     actual_tokens: int | None,
+    request_id: str | None = None,
 ) -> None:
     """Record the one terminal observation for a streamed request.
 
@@ -410,6 +428,7 @@ def _record_observation(
                 reserved_tokens=reserved_tokens,
                 actual_tokens=actual_tokens,
                 decision=decision,
+                request_id=request_id,
             )
         )
     except Exception:
@@ -433,6 +452,7 @@ def _prepared(
     ttfb_ms: float,
     decision: dict[str, Any] | None,
     start_time: float,
+    request_id: str | None = None,
 ) -> PreparedStream:
     """Wrap a primed iterator in the reservation settlement it must perform."""
     renderer = StreamRenderer(model=request.model)
@@ -452,6 +472,7 @@ def _prepared(
         ttfb_ms=ttfb_ms,
         decision=decision,
         start_time=start_time,
+        request_id=request_id,
     )
     return PreparedStream(
         events=events,
@@ -479,6 +500,7 @@ async def _settled_events(
     ttfb_ms: float,
     decision: dict[str, Any] | None,
     start_time: float,
+    request_id: str | None = None,
 ) -> AsyncIterator[str]:
     """Render the stream and settle its reservation exactly once.
 
@@ -552,6 +574,7 @@ async def _settled_events(
                 ttfb_ms=ttfb_ms,
                 reserved_tokens=estimate,
                 actual_tokens=actual_tok,
+                request_id=request_id,
             )
 
 

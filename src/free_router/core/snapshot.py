@@ -14,7 +14,9 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from free_router.core.config import Config, ConfigError, ModelConfig, RoutingConfig
 from free_router.core.dispatch import Dispatcher
 from free_router.keys.manager import KeyManager
-from free_router.providers.base import supported_providers
+from free_router.providers.base import ProviderRegistry, supported_providers
+from free_router.providers.pacing import ProviderPacer
+from free_router.providers.templates import BUILTIN_CUSTOM_PROVIDERS, ProviderTemplate
 from free_router.quota.breaker import ContextBreaker
 from free_router.quota.cooldown import CooldownManager
 from free_router.quota.dimensions import QuotaDimension
@@ -34,6 +36,7 @@ __all__ = [
     "RuntimeSnapshot",
     "build_candidate_snapshot",
     "build_effective_config",
+    "build_provider_registry",
 ]
 
 
@@ -60,11 +63,42 @@ class RuntimeSnapshot:
     managed_keys: Mapping[tuple[str, str], ProviderKeyMetadata]
     dispatcher: Dispatcher
     published_at: datetime
+    provider_registry: ProviderRegistry = ProviderRegistry()
 
     def is_provider_enabled(self, provider: str) -> bool:
         """Return ``True`` unless an explicit managed override disables ``provider``."""
         policy = self.providers.get(provider)
         return True if policy is None else policy.enabled
+
+
+def build_provider_registry(records: Sequence[ManagedConfigRecord]) -> ProviderRegistry:
+    """Build an immutable :class:`ProviderRegistry` from managed template snapshots."""
+    templates: dict[str, ProviderTemplate] = {}
+    for rec in records:
+        if rec.resource_type != ManagedResourceType.PROVIDER_TEMPLATE.value:
+            continue
+        try:
+            tpl = ProviderTemplate.model_validate(rec.value)
+        except ValidationError as exc:
+            raise ConfigError(
+                f"Invalid managed provider template snapshot for '{rec.resource_key}'."
+            ) from exc
+        if tpl.protocol != "openai_compatible":
+            raise ConfigError(
+                f"Managed provider template '{rec.resource_key}' must use "
+                "protocol='openai_compatible'."
+            )
+        if tpl.name != rec.resource_key:
+            raise ConfigError(
+                f"Managed provider template key '{rec.resource_key}' does not match "
+                f"template name '{tpl.name}'."
+            )
+        if tpl.name in BUILTIN_CUSTOM_PROVIDERS:
+            raise ConfigError(
+                f"Managed provider template '{tpl.name}' collides with a built-in provider."
+            )
+        templates[tpl.name] = tpl
+    return ProviderRegistry(templates=MappingProxyType(templates))
 
 
 def build_effective_config(
@@ -127,7 +161,8 @@ def build_effective_config(
 
     effective._config_mtime = base_config.config_mtime
 
-    supported = supported_providers()
+    registry = build_provider_registry(records)
+    supported = supported_providers(registry)
     for model in effective.models:
         if model.provider not in supported:
             raise ConfigError(
@@ -157,11 +192,13 @@ def build_candidate_snapshot(
     http_client: httpx.AsyncClient,
     telemetry: TelemetryRecorder | None = None,
     previous_key_manager: KeyManager | None = None,
+    pacer: ProviderPacer | None = None,
 ) -> RuntimeSnapshot:
     """Validate and construct an immutable candidate :class:`RuntimeSnapshot`.
 
     Does not mutate live state on the shared trackers or previous snapshot.
     """
+    provider_registry = build_provider_registry(managed_records)
     effective_config, providers = build_effective_config(base_config, managed_records)
     managed_key_map: dict[tuple[str, str], ProviderKeyMetadata] = {
         (rec.provider, rec.alias): rec for rec in managed_keys
@@ -190,6 +227,8 @@ def build_candidate_snapshot(
         attempt_budget_seconds=effective_config.dispatch.attempt_budget_seconds,
         backoff_seconds=effective_config.dispatch.backoff_seconds,
         telemetry=telemetry,
+        provider_registry=provider_registry,
+        pacer=pacer,
     )
     return RuntimeSnapshot(
         revision=revision,
@@ -198,6 +237,7 @@ def build_candidate_snapshot(
         managed_keys=MappingProxyType(managed_key_map),
         dispatcher=dispatcher,
         published_at=datetime.now(UTC),
+        provider_registry=provider_registry,
     )
 
 

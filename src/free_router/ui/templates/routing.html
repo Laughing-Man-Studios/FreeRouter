@@ -1,0 +1,71 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="section-header">
+  <h1>Routing Policy Editor</h1>
+  <button id="routing-refresh" type="button">Refresh</button>
+</div>
+
+<div id="routing-disabled-notice" class="banner warn hidden">
+  <span>Routing policy is not configured on this instance.</span>
+</div>
+
+<section class="card" id="routing-weights-card">
+  <h2>Weights &amp; Latency Ceiling</h2>
+  <form id="routing-weights-form">
+    <div class="form-row">
+      <div>
+        <label for="weight-quality">Quality Weight</label>
+        <input id="weight-quality" type="range" min="0" max="100" step="1">
+        <input id="weight-quality-num" type="number" min="0" step="0.01" required>
+      </div>
+      <div>
+        <label for="weight-tool">Tool Support Weight</label>
+        <input id="weight-tool" type="range" min="0" max="100" step="1">
+        <input id="weight-tool-num" type="number" min="0" step="0.01" required>
+      </div>
+      <div>
+        <label for="weight-latency">Latency Weight</label>
+        <input id="weight-latency" type="range" min="0" max="100" step="1">
+        <input id="weight-latency-num" type="number" min="0" step="0.01" required>
+      </div>
+      <div>
+        <label for="latency-ceiling">Latency Ceiling (ms)</label>
+        <input id="latency-ceiling" type="number" min="1" step="1" required>
+      </div>
+    </div>
+    <div class="inline-actions">
+      <button type="submit" class="primary">Save Weights</button>
+      <button id="preview-btn" type="button">Run Server Preview</button>
+    </div>
+  </form>
+</section>
+
+<section class="card">
+  <h2>Simulated Ranking Preview (Server-Side)</h2>
+  <p class="muted">
+    Computed exclusively by <code>POST /admin/v1/routing/preview</code> with zero side effects.
+  </p>
+  <div class="form-row">
+    <div>
+      <label for="prev-input-tokens">Input Tokens</label>
+      <input id="prev-input-tokens" type="number" min="0" value="0">
+    </div>
+    <div>
+      <label for="prev-reserved-output">Reserved Output (optional)</label>
+      <input id="prev-reserved-output" type="number" min="0" placeholder="policy default">
+    </div>
+    <div class="inline-actions">
+      <label><input id="prev-streaming" type="checkbox"> Streaming</label>
+      <label><input id="prev-tools" type="checkbox"> Tools</label>
+      <label><input id="prev-vision" type="checkbox"> Vision</label>
+      <label><input id="prev-json" type="checkbox"> JSON Schema</label>
+    </div>
+  </div>
+  <div id="preview-result"></div>
+</section>
+
+<section class="card">
+  <h2>Model Fallbacks</h2>
+  <div class="table-wrap" id="fallbacks-table"></div>
+</section>
+{% endblock %}

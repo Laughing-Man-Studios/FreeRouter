@@ -391,3 +391,49 @@ def test_upgrade_0004_to_0005_and_downgrade(tmp_path: Path) -> None:
     command.downgrade(cfg, "0004_telemetry")
     assert current_revision(db_path) == "0004_telemetry"
     assert "managed_configs" not in _table_names(db_path)
+
+
+def test_upgrade_0005_to_0006_and_downgrade(tmp_path: Path) -> None:
+    """Upgrading 0005 -> 0006 adds nullable request_id and index, preserving rows."""
+    from alembic import command
+
+    db_path = tmp_path / "m7.db"
+    cfg = alembic_config(db_path)
+    command.upgrade(cfg, "0005_managed_state")
+
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            "INSERT INTO telemetry_observations "
+            "(created_at, provider, model_id, outcome, tool_requested, structured_requested) "
+            "VALUES ('2026-12-20T00:00:00+00:00', 'google', 'gemini-x', 'success', 0, 0)"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    command.upgrade(cfg, "0006_telemetry_request_id")
+    assert current_revision(db_path) == "0006_telemetry_request_id"
+
+    conn = sqlite3.connect(db_path)
+    try:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(telemetry_observations)").fetchall()}
+        indexes = {
+            r[1] for r in conn.execute("PRAGMA index_list(telemetry_observations)").fetchall()
+        }
+        row = conn.execute("SELECT request_id FROM telemetry_observations").fetchone()
+    finally:
+        conn.close()
+
+    assert "request_id" in cols
+    assert "ix_telemetry_observations_request_id" in indexes
+    assert row == (None,)
+
+    command.downgrade(cfg, "0005_managed_state")
+    assert current_revision(db_path) == "0005_managed_state"
+    conn = sqlite3.connect(db_path)
+    try:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(telemetry_observations)").fetchall()}
+    finally:
+        conn.close()
+    assert "request_id" not in cols

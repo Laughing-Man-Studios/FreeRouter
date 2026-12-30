@@ -15,6 +15,9 @@ from free_router.storage.models import (
     AuditEventInput,
     AuditEventRecord,
     AuditQuery,
+    DecisionDetailRecord,
+    DecisionQuery,
+    DecisionSummaryRecord,
     ManagedConfigRecord,
     ModelMetricsAggregate,
     ObservationSummary,
@@ -22,6 +25,7 @@ from free_router.storage.models import (
     ProviderKeyMetadata,
     ReencryptedEnvelope,
     StorageHealth,
+    WindowedStatsSummary,
 )
 
 if TYPE_CHECKING:
@@ -288,6 +292,20 @@ class MetricsRepository(Protocol):
 
     async def summarize_observations(self, *, since: datetime | None = None) -> ObservationSummary:
         """Return aggregate request statistics (metadata-only, no content)."""
+        ...
+
+    async def summarize_window(
+        self, window: str, *, now: datetime | None = None
+    ) -> WindowedStatsSummary:
+        """Return time-windowed request statistics with latency percentiles."""
+        ...
+
+    async def list_decisions(self, query: DecisionQuery) -> tuple[list[DecisionSummaryRecord], int]:
+        """List non-null ``free`` routing decision observations newest-first."""
+        ...
+
+    async def get_decision(self, decision_id: int) -> DecisionDetailRecord | None:
+        """Return full metadata-only detail for one ``free`` decision, or ``None``."""
         ...
 
 

@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="section-header">
+  <h1>Key Management</h1>
+  <div class="inline-actions">
+    <button id="keys-refresh" type="button">Refresh</button>
+  </div>
+</div>
+
+<section class="card">
+  <h2>Master Key Ring</h2>
+  <div id="keyring-status"></div>
+  <div class="inline-actions">
+    <button id="keyring-rotate-btn" type="button" class="primary">Rotate key-ring version</button>
+  </div>
+</section>
+
+<section class="card">
+  <div class="section-header">
+    <h2>Provider Keys</h2>
+    <div class="inline-actions">
+      <select id="keys-provider-select"></select>
+      <button id="add-key-btn" type="button" class="primary">Add Key</button>
+    </div>
+  </div>
+  <p class="muted">
+    Plaintext API keys are write-only, cleared immediately after submission, and never echoed
+    in responses or stored in the browser.
+  </p>
+  <div class="table-wrap" id="keys-table"></div>
+</section>
+{% endblock %}

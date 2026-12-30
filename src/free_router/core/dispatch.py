@@ -69,7 +69,9 @@ from free_router.keys.errors import (
     ManagedKeyNotFoundError,
 )
 from free_router.keys.manager import KeyManager, KeyRef, KeySelection
-from free_router.providers.base import build_adapter
+from free_router.providers.base import ProviderRegistry, build_adapter
+from free_router.providers.pacing import ProviderPacer
+from free_router.providers.templates import BUILTIN_CUSTOM_PROVIDERS
 from free_router.quota.breaker import ContextBreaker
 from free_router.quota.cooldown import CooldownManager
 from free_router.quota.estimation import estimate_input_tokens
@@ -155,6 +157,8 @@ class Dispatcher:
         attempt_budget_seconds: float = 10.0,
         backoff_seconds: float = 0.2,
         telemetry: TelemetryRecorder | None = None,
+        provider_registry: ProviderRegistry | None = None,
+        pacer: ProviderPacer | None = None,
     ) -> None:
         """Wire the dispatcher's collaborators.
 
@@ -180,6 +184,8 @@ class Dispatcher:
         self._attempt_budget = attempt_budget_seconds
         self._backoff = backoff_seconds
         self._telemetry = telemetry
+        self._provider_registry = provider_registry
+        self._pacer = pacer
 
     @property
     def quota(self) -> QuotaTracker:
@@ -206,6 +212,16 @@ class Dispatcher:
         """The telemetry recorder, or ``None`` when telemetry is disabled."""
         return self._telemetry
 
+    @property
+    def provider_registry(self) -> ProviderRegistry | None:
+        """The immutable provider registry for this snapshot."""
+        return self._provider_registry
+
+    @property
+    def pacer(self) -> ProviderPacer | None:
+        """The shared per-provider pacer."""
+        return self._pacer
+
     def _observe(
         self,
         *,
@@ -218,6 +234,7 @@ class Dispatcher:
         reserved_tokens: int | None,
         actual_tokens: int | None,
         decision: dict[str, Any] | None,
+        request_id: str | None = None,
     ) -> None:
         """Enqueue one terminal telemetry observation.
 
@@ -226,6 +243,7 @@ class Dispatcher:
         """
         if self._telemetry is None:
             return
+        from free_router.core.logging import current_context
         from free_router.core.telemetry import (
             Observation,
             check_structural_validity,
@@ -246,6 +264,7 @@ class Dispatcher:
                 structured_requested=structured_requested,
             )
 
+            resolved_request_id = request_id or current_context().get("request_id")
             self._telemetry.observe(
                 Observation(
                     provider=provider,
@@ -260,6 +279,9 @@ class Dispatcher:
                     reserved_tokens=reserved_tokens,
                     actual_tokens=actual_tokens,
                     decision=decision,
+                    request_id=resolved_request_id
+                    if isinstance(resolved_request_id, str)
+                    else None,
                 )
             )
         except Exception:
@@ -273,6 +295,7 @@ class Dispatcher:
         provider: str,
         model_id: str,
         decision: dict[str, Any] | None = None,
+        request_id: str | None = None,
     ) -> DispatchOutcome:
         """Dispatch one request, retrying transient faults and failing over keys.
 
@@ -341,7 +364,15 @@ class Dispatcher:
 
                 dispatched = True
                 try:
-                    adapter = build_adapter(provider, self._http_client)
+                    if provider in BUILTIN_CUSTOM_PROVIDERS:
+                        adapter = build_adapter(provider, self._http_client)
+                    else:
+                        adapter = build_adapter(
+                            provider,
+                            self._http_client,
+                            registry=self._provider_registry,
+                            pacer=self._pacer,
+                        )
                     response = await adapter.chat_completion(request, model_id, key)
                 except ProviderRateLimitError as exc:
                     # The request was sent, so its quota is spent regardless.
@@ -473,6 +504,7 @@ class Dispatcher:
                     reserved_tokens=estimated,
                     actual_tokens=actual_tok,
                     decision=decision,
+                    request_id=request_id,
                 )
                 return DispatchOutcome(
                     response=response,
@@ -511,6 +543,7 @@ class Dispatcher:
                     reserved_tokens=estimated,
                     actual_tokens=None,
                     decision=decision,
+                    request_id=request_id,
                 )
             raise
 

@@ -35,6 +35,9 @@ from free_router.storage.models import (
     AuditEventRecord,
     AuditOutcome,
     AuditQuery,
+    DecisionDetailRecord,
+    DecisionQuery,
+    DecisionSummaryRecord,
     ManagedConfigRecord,
     ModelMetricsAggregate,
     ObservationSummary,
@@ -42,6 +45,7 @@ from free_router.storage.models import (
     ProviderKeyMetadata,
     ReencryptedEnvelope,
     StorageHealth,
+    WindowedStatsSummary,
 )
 from free_router.telemetry.persistence import TelemetryStore
 
@@ -934,6 +938,26 @@ class SqliteMetricsRepository:
             )
         except _TRANSLATABLE_ERRORS as exc:
             raise _translate_sqlite_error(exc, "summarize_observations") from exc
+
+    async def summarize_window(
+        self, window: str, *, now: datetime | None = None
+    ) -> WindowedStatsSummary:
+        try:
+            return await self._store.summarize_window(window, now=now, connection=self._connection)
+        except _TRANSLATABLE_ERRORS as exc:
+            raise _translate_sqlite_error(exc, "summarize_window") from exc
+
+    async def list_decisions(self, query: DecisionQuery) -> tuple[list[DecisionSummaryRecord], int]:
+        try:
+            return await self._store.list_decisions(query, connection=self._connection)
+        except _TRANSLATABLE_ERRORS as exc:
+            raise _translate_sqlite_error(exc, "list_decisions") from exc
+
+    async def get_decision(self, decision_id: int) -> DecisionDetailRecord | None:
+        try:
+            return await self._store.get_decision(decision_id, connection=self._connection)
+        except _TRANSLATABLE_ERRORS as exc:
+            raise _translate_sqlite_error(exc, "get_decision") from exc
 
 
 class SqliteUnitOfWork:

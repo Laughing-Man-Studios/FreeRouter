@@ -1,0 +1,66 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="section-header">
+  <h1>Explainable Routing Decision Explorer</h1>
+  <button id="decisions-refresh" type="button">Refresh</button>
+</div>
+
+<section class="card">
+  <form id="decisions-filter-form">
+    <div class="form-row">
+      <div>
+        <label for="dec-request-id">Request ID (exact)</label>
+        <input id="dec-request-id" type="text" maxlength="128" placeholder="req-...">
+      </div>
+      <div>
+        <label for="dec-model">Selected Model</label>
+        <input id="dec-model" type="text" placeholder="decision.selected">
+      </div>
+      <div>
+        <label for="dec-provider">Provider</label>
+        <input id="dec-provider" type="text" placeholder="google, mistral...">
+      </div>
+      <div>
+        <label for="dec-outcome">Outcome</label>
+        <select id="dec-outcome">
+          <option value="">Any</option>
+          <option value="success">success</option>
+          <option value="provider_error">provider_error</option>
+          <option value="rate_limited">rate_limited</option>
+          <option value="timeout">timeout</option>
+          <option value="transport_error">transport_error</option>
+          <option value="invalid_response">invalid_response</option>
+          <option value="request_error">request_error</option>
+          <option value="client_aborted">client_aborted</option>
+        </select>
+      </div>
+      <div>
+        <label for="dec-since">Since (UTC ISO-8601)</label>
+        <input id="dec-since" type="text" placeholder="2026-12-01T00:00:00Z">
+      </div>
+      <div>
+        <label for="dec-until">Until (UTC ISO-8601)</label>
+        <input id="dec-until" type="text" placeholder="2026-12-31T00:00:00Z">
+      </div>
+    </div>
+    <button type="submit" class="primary">Search</button>
+  </form>
+</section>
+
+<section class="card">
+  <div class="section-header">
+    <h2>Decisions</h2>
+    <div class="inline-actions">
+      <span id="decisions-meta" class="muted"></span>
+      <button id="decisions-prev" type="button">Previous</button>
+      <button id="decisions-next" type="button">Next</button>
+    </div>
+  </div>
+  <div class="table-wrap" id="decisions-table"></div>
+</section>
+
+<section class="card hidden" id="decision-detail-card">
+  <h2>Decision Detail</h2>
+  <div id="decision-detail-body"></div>
+</section>
+{% endblock %}

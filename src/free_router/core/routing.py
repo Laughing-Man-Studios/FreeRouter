@@ -42,6 +42,8 @@ __all__ = [
     "ModelScore",
     "RankedCandidate",
     "RoutingDecision",
+    "RoutingPreview",
+    "preview_selection",
     "rank_candidates",
     "resolve_request",
     "score_model",
@@ -129,6 +131,23 @@ class RoutingDecision(BaseModel):
     score: float
     contributions: dict[str, float]
     weights: RoutingWeights
+    estimates: EstimatePolicyRecord
+    candidates: tuple[RankedCandidate, ...]
+    excluded: tuple[Exclusion, ...]
+
+
+class RoutingPreview(BaseModel):
+    """Side-effect-free simulated ranking preview result (M7 spec §4)."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    weights: RoutingWeights
+    normalized_weights: dict[str, float]
+    latency_ceiling_ms: int
+    requirements: RequestRequirements
+    selected: str | None
+    score: float | None
+    contributions: dict[str, float] | None
     estimates: EstimatePolicyRecord
     candidates: tuple[RankedCandidate, ...]
     excluded: tuple[Exclusion, ...]
@@ -316,6 +335,174 @@ def _estimate_policy_record(config: Config) -> EstimatePolicyRecord:
     return EstimatePolicyRecord(enabled=False)
 
 
+def _evaluate_candidates(
+    config: Config,
+    requirements: RequestRequirements,
+    *,
+    capacity_probe: CapacityProbe | None = None,
+    estimate_lookup: EstimateLookup | None = None,
+) -> tuple[
+    list[tuple[int, ModelConfig, ModelScore]],
+    list[Exclusion],
+    RouterBaseError | None,
+    RouterBaseError | None,
+]:
+    """Run filtering, capacity probe, priors check, and scoring for all models."""
+    assert config.routing is not None
+    excluded: list[Exclusion] = []
+    candidates_with_scores: list[tuple[int, ModelConfig, ModelScore]] = []
+
+    first_capability_error: RouterBaseError | None = None
+    first_scoreable_capacity_error: RouterBaseError | None = None
+
+    for idx, model in enumerate(config.models):
+        m = mismatch(model, requirements)
+        if m is not None:
+            excluded.append(
+                Exclusion(
+                    model=model.id,
+                    reason=_capability_reason(m, model, requirements),
+                    detail=m.detail,
+                )
+            )
+            if first_capability_error is None:
+                first_capability_error = _capability_error(m)
+            continue
+
+        if capacity_probe is not None:
+            unavailable = capacity_probe(model, requirements.input_tokens)
+            if unavailable is not None:
+                excluded.append(
+                    Exclusion(
+                        model=model.id,
+                        reason=_capacity_reason(unavailable),
+                        detail=str(unavailable),
+                    )
+                )
+                if model.routing is not None and first_scoreable_capacity_error is None:
+                    first_scoreable_capacity_error = unavailable
+                continue
+
+        if model.routing is None:
+            excluded.append(
+                Exclusion(
+                    model=model.id,
+                    reason="not_configured_for_routing",
+                    detail="no routing priors",
+                )
+            )
+            continue
+
+        reliability_floor = (
+            config.telemetry.reliability_floor
+            if config.telemetry is not None
+            else DEFAULT_RELIABILITY_FLOOR
+        )
+        estimates = (
+            estimate_lookup(model.provider, model.provider_id)
+            if estimate_lookup is not None
+            else None
+        )
+        score = score_model(
+            model,
+            config.routing,
+            estimates,
+            reliability_floor=reliability_floor,
+        )
+        assert score is not None
+        candidates_with_scores.append((idx, model, score))
+
+    return (
+        candidates_with_scores,
+        excluded,
+        first_capability_error,
+        first_scoreable_capacity_error,
+    )
+
+
+def _ranked_candidate_records(
+    ranked: list[tuple[ModelConfig, ModelScore]],
+) -> tuple[RankedCandidate, ...]:
+    return tuple(
+        RankedCandidate(
+            model=m.id,
+            score=round(s.total, 3),
+            contributions={k: round(v, 3) for k, v in s.contributions.items()},
+            components={k: round(v, 3) for k, v in s.components.items()},
+            observed=_candidate_observed(m, s),
+        )
+        for m, s in ranked
+    )
+
+
+def preview_selection(
+    config: Config,
+    requirements: RequestRequirements,
+    *,
+    weights: RoutingWeights | None = None,
+    latency_ceiling_ms: int | None = None,
+    capacity_probe: CapacityProbe | None = None,
+    estimate_lookup: EstimateLookup | None = None,
+) -> RoutingPreview:
+    """Simulate ``free`` model selection without mutating state or raising on empty survivors."""
+    if config.routing is None:
+        available = ", ".join(m.id for m in config.models)
+        raise UnsupportedModelError(
+            f"Model '{FREE_MODEL_ID}' is not available. Configured models: {available}.",
+            param="model",
+        )
+
+    effective_weights = weights if weights is not None else config.routing.weights
+    effective_ceiling = (
+        latency_ceiling_ms if latency_ceiling_ms is not None else config.routing.latency_ceiling_ms
+    )
+    overlay_policy = RoutingConfig(weights=effective_weights, latency_ceiling_ms=effective_ceiling)
+    overlay_config = config.model_copy(update={"routing": overlay_policy})
+
+    w_total = effective_weights.quality + effective_weights.tool_support + effective_weights.latency
+    normalized_weights = {
+        "quality": effective_weights.quality / w_total,
+        "tool_support": effective_weights.tool_support / w_total,
+        "latency": effective_weights.latency / w_total,
+    }
+
+    candidates_with_scores, excluded, _cap_err, _cap_probe_err = _evaluate_candidates(
+        overlay_config,
+        requirements,
+        capacity_probe=capacity_probe,
+        estimate_lookup=estimate_lookup,
+    )
+
+    if not candidates_with_scores:
+        return RoutingPreview(
+            weights=effective_weights,
+            normalized_weights=normalized_weights,
+            latency_ceiling_ms=effective_ceiling,
+            requirements=requirements,
+            selected=None,
+            score=None,
+            contributions=None,
+            estimates=_estimate_policy_record(overlay_config),
+            candidates=(),
+            excluded=tuple(excluded),
+        )
+
+    ranked = rank_candidates(candidates_with_scores)
+    winner_model, winner_score = ranked[0]
+    return RoutingPreview(
+        weights=effective_weights,
+        normalized_weights=normalized_weights,
+        latency_ceiling_ms=effective_ceiling,
+        requirements=requirements,
+        selected=winner_model.id,
+        score=round(winner_score.total, 3),
+        contributions={k: round(v, 3) for k, v in winner_score.contributions.items()},
+        estimates=_estimate_policy_record(overlay_config),
+        candidates=_ranked_candidate_records(ranked),
+        excluded=tuple(excluded),
+    )
+
+
 def select_model(
     config: Config,
     requirements: RequestRequirements,
@@ -341,77 +528,17 @@ def select_model(
             param="model",
         )
 
-    excluded: list[Exclusion] = []
-    candidates_with_scores: list[tuple[int, ModelConfig, ModelScore]] = []
-
-    first_capability_error: RouterBaseError | None = None
-    # Only a capacity failure on a *scoreable* model explains why ``free``
-    # could not be served: a model without priors is not a candidate at any
-    # score, so its capacity is irrelevant to the decision (R10).
-    first_scoreable_capacity_error: RouterBaseError | None = None
-
-    for idx, model in enumerate(config.models):
-        # 1. Capability filtering: a required capability removes the model
-        #    before scoring, and the exclusion is recorded (spec §3).
-        m = mismatch(model, requirements)
-        if m is not None:
-            excluded.append(
-                Exclusion(
-                    model=model.id,
-                    reason=_capability_reason(m, model, requirements),
-                    detail=m.detail,
-                )
-            )
-            if first_capability_error is None:
-                first_capability_error = _capability_error(m)
-            continue
-
-        # 2. Quota and cooldown: binary, never proportional (spec §3).
-        if capacity_probe is not None:
-            unavailable = capacity_probe(model, requirements.input_tokens)
-            if unavailable is not None:
-                excluded.append(
-                    Exclusion(
-                        model=model.id,
-                        reason=_capacity_reason(unavailable),
-                        detail=str(unavailable),
-                    )
-                )
-                if model.routing is not None and first_scoreable_capacity_error is None:
-                    first_scoreable_capacity_error = unavailable
-                continue
-
-        # 3. Selection: a model without priors is not a candidate for ``free``
-        #    at any score, but stays explicitly selectable (R10).
-        if model.routing is None:
-            excluded.append(
-                Exclusion(
-                    model=model.id,
-                    reason="not_configured_for_routing",
-                    detail="no routing priors",
-                )
-            )
-            continue
-
-        # 4. Ranking: score every survivor.
-        reliability_floor = (
-            config.telemetry.reliability_floor
-            if config.telemetry is not None
-            else DEFAULT_RELIABILITY_FLOOR
-        )
-        estimates = (
-            estimate_lookup(model.provider, model.provider_id)
-            if estimate_lookup is not None
-            else None
-        )
-        score = score_model(
-            model,
-            config.routing,
-            estimates,
-            reliability_floor=reliability_floor,
-        )
-        assert score is not None
-        candidates_with_scores.append((idx, model, score))
+    (
+        candidates_with_scores,
+        excluded,
+        first_capability_error,
+        first_scoreable_capacity_error,
+    ) = _evaluate_candidates(
+        config,
+        requirements,
+        capacity_probe=capacity_probe,
+        estimate_lookup=estimate_lookup,
+    )
 
     # Handle case where no model survived.
     if not candidates_with_scores:
@@ -444,17 +571,7 @@ def select_model(
     # 5. Rank survivors
     ranked = rank_candidates(candidates_with_scores)
     winner_model, winner_score = ranked[0]
-
-    ranked_candidates = tuple(
-        RankedCandidate(
-            model=m.id,
-            score=round(s.total, 3),
-            contributions={k: round(v, 3) for k, v in s.contributions.items()},
-            components={k: round(v, 3) for k, v in s.components.items()},
-            observed=_candidate_observed(m, s),
-        )
-        for m, s in ranked
-    )
+    ranked_candidates = _ranked_candidate_records(ranked)
 
     decision = RoutingDecision(
         requested=FREE_MODEL_ID,

@@ -49,6 +49,7 @@ from free_router.quota.dimensions import DimensionResource, QuotaDimension, Wind
 from free_router.quota.estimation import (
     DEFAULT_OUTPUT_TOKEN_ASSUMPTION,
 )
+from free_router.quota.wall_clock import wall_clock_bucket
 
 __all__ = [
     "QuotaTracker",
@@ -127,6 +128,7 @@ class _Entry:
     at: float
     reserved: float
     actual: float | None = None
+    wall_at: float | None = None
 
     @property
     def effective(self) -> float:
@@ -141,7 +143,13 @@ class _Window:
     dimension: QuotaDimension
     entries: list[_Entry] = field(default_factory=list)
 
-    def used(self, now: float) -> float:
+    def _wall_bucket(self, wall_now: float) -> tuple[float, float]:
+        tz = self.dimension.reset_timezone
+        tod = self.dimension.reset_time_of_day or "00:00"
+        assert tz is not None
+        return wall_clock_bucket(wall_now, tz, tod)
+
+    def used(self, now: float, wall_now: float | None = None) -> float:
         """Total usage inside the window containing ``now``.
 
         A rolling window counts everything within the trailing period. A fixed
@@ -150,6 +158,14 @@ class _Window:
         real: at a boundary a request can be admitted immediately after one
         admitted a moment before.
         """
+        if self.dimension.is_wall_clock_fixed and wall_now is not None:
+            start, end = self._wall_bucket(wall_now)
+            return sum(
+                e.effective
+                for e in self.entries
+                if e.wall_at is not None and start <= e.wall_at < end
+            )
+
         if self.dimension.reset is WindowReset.FIXED:
             bucket = self._bucket(now)
             return sum(e.effective for e in self.entries if self._bucket(e.at) == bucket)
@@ -157,63 +173,35 @@ class _Window:
         window = self.dimension.window_seconds
         return sum(e.effective for e in self.entries if now - e.at < window)
 
-    def has_room(self, now: float, additional: float) -> bool:
-        """True when ``additional`` more can be consumed without exceeding the limit.
-
-        Two regimes, because a fractional ceiling is a genuinely different
-        constraint rather than a smaller version of the same one.
-
-        When the limit can hold ``additional``, this is a token-bucket check: a
-        full bucket permits a burst up to the limit and refills continuously, so
-        summing usage inside the trailing window gives the same answer.
-
-        When the limit is *smaller* than a single request -- Mistral's
-        ``ministral-14b-2512`` permits 0.50 requests/second, meaning one request
-        every two seconds -- the bucket can never hold a whole request, so
-        summing would refuse every request forever. The real constraint is a
-        minimum spacing of ``additional * window / limit`` seconds between
-        requests, which is what a sub-one-per-second rate limit means in
-        practice.
-
-        That fallback is **request-rate semantics only**. A token dimension whose
-        limit is smaller than a single request is a different situation: the
-        budget genuinely cannot cover the request and no amount of waiting
-        changes that, so it is refused. Applying spacing to tokens would let an
-        over-budget request through after a pause.
-        """
+    def has_room(self, now: float, additional: float, wall_now: float | None = None) -> bool:
+        """True when ``additional`` more can be consumed without exceeding the limit."""
         limit = self.dimension.limit
         if additional <= limit:
-            return self.used(now) + additional <= limit
+            return self.used(now, wall_now=wall_now) + additional <= limit
 
         if not self.dimension.is_requests:
             return False
 
         window = self.dimension.window_seconds
         minimum_spacing = additional * window / limit
-        # The lookback is the minimum spacing, which is longer than the window
-        # whenever the limit is below one. Filtering by the window instead let a
-        # request through at 1.9s under a 2s spacing: the only prior entry had
-        # already aged out of the 1s window, so the check saw nothing to wait for.
         recent = [e.at for e in self.entries if now - e.at < minimum_spacing]
         if not recent:
             return True
         return (now - max(recent)) >= minimum_spacing
 
-    def reserve(self, at: float, amount: float) -> _Entry:
+    def reserve(self, at: float, amount: float, *, wall_at: float | None = None) -> _Entry:
         """Record a reservation and return its entry."""
-        entry = _Entry(at=at, reserved=amount)
+        entry = _Entry(at=at, reserved=amount, wall_at=wall_at)
         self.entries.append(entry)
         return entry
 
-    def prune(self, now: float) -> None:
-        """Drop entries that can no longer affect any future window.
-
-        Bounded rather than aggressive: the list is scanned only once it has
-        grown past a threshold, because the usual case is a handful of live
-        entries and pruning on every reservation would be wasted work on the
-        latency-sensitive dispatch path.
-        """
+    def prune(self, now: float, *, wall_now: float | None = None) -> None:
+        """Drop entries that can no longer affect any future window."""
         if len(self.entries) < _PRUNE_THRESHOLD:
+            return
+        if self.dimension.is_wall_clock_fixed and wall_now is not None:
+            start, _ = self._wall_bucket(wall_now)
+            self.entries = [e for e in self.entries if e.wall_at is not None and e.wall_at >= start]
             return
         keep_from = now - self.dimension.window_seconds
         self.entries = [e for e in self.entries if e.at >= keep_from]
@@ -222,23 +210,17 @@ class _Window:
         return int(at // self.dimension.window_seconds)
 
     def bucket_of(self, at: float) -> int:
-        """The bucket an instant falls in, for a fixed window.
-
-        Public because persistence needs to reason about which bucket a
-        restored reservation belongs to, and reimplementing the arithmetic
-        outside this class is how the two would drift apart.
-        """
+        """The bucket an instant falls in, for a fixed window."""
         return self._bucket(at)
 
     def bucket_end(self, now: float) -> float:
-        """The instant the bucket containing ``now`` ends, for a fixed window.
-
-        This is the boundary the window *actually* honours. It is not a
-        documented boundary it does not: Google's daily allowance resets at
-        midnight Pacific, but nothing here knows about Pacific, so the honest
-        thing to persist is the boundary the code uses.
-        """
+        """The instant the bucket containing ``now`` ends, for a legacy fixed window."""
         return (self._bucket(now) + 1) * self.dimension.window_seconds
+
+    def wall_bucket_end(self, wall_now: float) -> float:
+        """The exact UTC epoch instant when the current local wall-clock bucket ends."""
+        _, end = self._wall_bucket(wall_now)
+        return end
 
 
 class QuotaTracker:
@@ -327,14 +309,10 @@ class QuotaTracker:
             new_dims: dict[tuple[str, str], list[_Window]] = {}
             for key, dimensions in dimensions_by_model.items():
                 existing_windows = self._dimensions.get(key, [])
-                existing_by_sig = {
-                    (w.dimension.resource, w.dimension.window_seconds, w.dimension.reset): w
-                    for w in existing_windows
-                }
+                existing_by_sig = {w.dimension.identity_key: w for w in existing_windows}
                 updated: list[_Window] = []
                 for dim in dimensions:
-                    sig = (dim.resource, dim.window_seconds, dim.reset)
-                    prev = existing_by_sig.get(sig)
+                    prev = existing_by_sig.get(dim.identity_key)
                     if prev is not None:
                         prev.dimension = dim
                         updated.append(prev)
@@ -346,68 +324,47 @@ class QuotaTracker:
     def snapshot_usage(self) -> dict[tuple[str, str], list[dict[str, Any]]]:
         """Return read-only live usage per configured model and dimension."""
         now = self._clock()
+        wall_now = self._wall_clock()
         result: dict[tuple[str, str], list[dict[str, Any]]] = {}
         for key, windows in self._dimensions.items():
             items: list[dict[str, Any]] = []
             for window in windows:
-                used = window.used(now)
+                used = window.used(now, wall_now=wall_now)
                 dim = window.dimension
-                items.append(
-                    {
-                        "resource": dim.resource.value,
-                        "limit": dim.limit,
-                        "window_seconds": dim.window_seconds,
-                        "reset": dim.reset.value,
-                        "provenance": dim.provenance.value,
-                        "used": round(used, 4),
-                        "remaining": max(0.0, round(dim.limit - used, 4)),
-                    }
-                )
+                item: dict[str, Any] = {
+                    "resource": dim.resource.value,
+                    "limit": dim.limit,
+                    "window_seconds": dim.window_seconds,
+                    "reset": dim.reset.value,
+                    "provenance": dim.provenance.value,
+                    "used": round(used, 4),
+                    "remaining": max(0.0, round(dim.limit - used, 4)),
+                }
+                if dim.is_wall_clock_fixed:
+                    item["reset_timezone"] = dim.reset_timezone
+                    item["reset_time_of_day"] = dim.reset_time_of_day
+                    item["reset_at"] = to_iso(window.wall_bucket_end(wall_now))
+                items.append(item)
             result[key] = items
         return result
 
     def available(self, provider: str, model_id: str) -> bool:
-        """True when the model plausibly has room for another request.
-
-        Advisory, and deliberately coarse. It asks whether each dimension can
-        absorb the *smallest useful* dispatch -- one request and one token --
-        rather than the cost of the request actually in hand, which is not known
-        until :meth:`reserve`.
-
-        The token check uses ``1.0``, not ``0.0``. Asking a token dimension
-        whether it has room for zero tokens is true whenever the window is not
-        over its limit, which made this report "available" while the budget was
-        fully spent.
-
-        It is a read without the lock, so a caller must still handle
-        :meth:`reserve` returning ``None`` when concurrent requests took the
-        remaining capacity between the check and the reservation.
-        """
+        """True when the model plausibly has room for another request."""
         now = self._clock()
-        return all(window.has_room(now, 1.0) for window in self._windows_for(provider, model_id))
+        wall_now = self._wall_clock()
+        return all(
+            window.has_room(now, 1.0, wall_now=wall_now)
+            for window in self._windows_for(provider, model_id)
+        )
 
     def daily_requests_exhausted(self, provider: str, model_id: str) -> bool:
-        """True when the per-day request budget for a model has no room left.
-
-        This is the only evidence the router owns for separating a daily-cap
-        ``429`` from a burst ``429`` (A4 item 2). The two are identical on the
-        wire, and neither provider publishes a signal that distinguishes them,
-        so the router asks the question it can actually answer: has the window
-        that resets once a day run out?
-
-        A model with no daily request dimension configured answers ``False``.
-        An unverified limit stays unenforced rather than being guessed at, and
-        the caller falls back to the provider's own retry hint.
-
-        Advisory like :meth:`available`: a read without the lock, used to
-        *classify* a refusal the provider has already issued, never to admit or
-        refuse one.
-        """
+        """True when the per-day request budget for a model has no room left."""
         now = self._clock()
+        wall_now = self._wall_clock()
         return any(
             window.dimension.resource is DimensionResource.REQUESTS
             and window.dimension.window_seconds >= _MINIMUM_DAILY_WINDOW_SECONDS
-            and not window.has_room(now, 1.0)
+            and not window.has_room(now, 1.0, wall_now=wall_now)
             for window in self._windows_for(provider, model_id)
         )
 
@@ -445,24 +402,22 @@ class QuotaTracker:
         )
         async with self._lock:
             now = self._clock()
+            wall_now = self._wall_clock()
             windows = self._windows_for(provider, model_id)
 
             for window in windows:
                 additional = 1.0 if window.dimension.is_requests else float(reserved_tokens)
-                if not window.has_room(now, additional):
+                if not window.has_room(now, additional, wall_now=wall_now):
                     return None
 
             identifier = self._next_identifier
             self._next_identifier += 1
 
-            # One entry per window, all under a single identifier. Reconciliation
-            # settles every entry for the reservation, so the request and token
-            # dimensions cannot drift apart.
             entries: list[tuple[_Window, _Entry]] = []
             for window in windows:
                 amount = 1.0 if window.dimension.is_requests else float(reserved_tokens)
-                entries.append((window, window.reserve(now, amount)))
-                window.prune(now)
+                entries.append((window, window.reserve(now, amount, wall_at=wall_now)))
+                window.prune(now, wall_now=wall_now)
             self._pending[identifier] = entries
 
         return Reservation(
@@ -520,14 +475,11 @@ class QuotaTracker:
         return actual_tokens <= reservation.reserved_tokens * _IMPLAUSIBLE_ACTUAL_FACTOR
 
     def used(self, provider: str, model_id: str, resource: DimensionResource) -> float:
-        """Current usage for one resource, for logging and diagnostics.
-
-        Counts every configured dimension of that resource summed. Diagnostic
-        only -- enforcement goes through :meth:`reserve`.
-        """
+        """Current usage for one resource, for logging and diagnostics."""
         now = self._clock()
+        wall_now = self._wall_clock()
         return sum(
-            window.used(now)
+            window.used(now, wall_now=wall_now)
             for window in self._windows_for(provider, model_id)
             if window.dimension.resource is resource
         )
@@ -564,7 +516,8 @@ class QuotaTracker:
             shutdown, whether or not the router had served a request.
         """
         now = self._clock()
-        offset = self._wall_clock() - now
+        wall_now = self._wall_clock()
+        offset = wall_now - now
         rows: list[dict[str, Any]] = []
 
         for (provider, model_id), windows in self._dimensions.items():
@@ -573,16 +526,9 @@ class QuotaTracker:
                     continue
                 dimension = window.dimension
                 reset_at: str | None = None
-                if dimension.reset is WindowReset.FIXED:
-                    # The instant the *current* bucket ends, in wall-clock
-                    # terms. This is the boundary the window actually uses, not
-                    # a documented one it does not: the honest thing to persist
-                    # is the boundary the code honours.
-                    # Monotonic to wall-clock is an *addition*: the offset is
-                    # wall_now - mono_now, so mono + offset is the wall
-                    # instant. Subtracting it produced a boundary far in the
-                    # past, which made every fixed window look already-reset
-                    # and silently discarded its restored usage.
+                if dimension.is_wall_clock_fixed:
+                    reset_at = to_iso(window.wall_bucket_end(wall_now))
+                elif dimension.reset is WindowReset.FIXED:
                     boundary = window.bucket_end(now) + offset
                     reset_at = to_iso(boundary)
                 rows.append(
@@ -595,13 +541,18 @@ class QuotaTracker:
                         "reset_at": reset_at,
                         "entries": [
                             {
-                                "at": round(entry.at + offset, 6),
+                                "at": round(
+                                    entry.wall_at
+                                    if entry.wall_at is not None
+                                    else entry.at + offset,
+                                    6,
+                                ),
                                 "reserved": entry.reserved,
                                 "actual": entry.actual,
                             }
                             for entry in window.entries
                         ],
-                        "flushed_at": to_iso(self._wall_clock()),
+                        "flushed_at": to_iso(wall_now),
                     }
                 )
         return rows
@@ -625,7 +576,8 @@ class QuotaTracker:
             The number of reservations restored.
         """
         now = self._clock()
-        offset = self._wall_clock() - now
+        wall_now = self._wall_clock()
+        offset = wall_now - now
         by_key = {
             (
                 row.get("provider"),
@@ -646,18 +598,26 @@ class QuotaTracker:
                 if row is None:
                     continue
 
-                if dimension.reset is WindowReset.FIXED:
+                wall_bounds: tuple[float, float] | None = None
+                if dimension.is_wall_clock_fixed:
                     reset_at = row.get("reset_at")
                     if not reset_at:
-                        # No boundary recorded, so the current bucket's usage
-                        # cannot be identified. Starting from zero is the safe
-                        # direction: it may admit a request the limit has
-                        # already refused, but it never refuses one it should
-                        # admit.
                         continue
-                    if self._wall_clock() >= from_iso(str(reset_at)):
-                        # The bucket has rolled since the flush. The old usage
-                        # belongs to a window that has reset.
+                    try:
+                        saved_reset = from_iso(str(reset_at))
+                    except ValueError:
+                        continue
+                    bucket_start, bucket_end = window._wall_bucket(wall_now)
+                    if abs(saved_reset - bucket_end) > 1.0:
+                        # Either the bucket rolled over or timezone/time-of-day
+                        # changed since the flush. Discard mismatched usage.
+                        continue
+                    wall_bounds = (bucket_start, bucket_end)
+                elif dimension.reset is WindowReset.FIXED:
+                    reset_at = row.get("reset_at")
+                    if not reset_at:
+                        continue
+                    if wall_now >= from_iso(str(reset_at)):
                         continue
 
                 for entry in row.get("entries") or []:
@@ -670,14 +630,22 @@ class QuotaTracker:
                     actual_value = None if actual is None else float(actual)
                     mono_at = wall_at - offset
 
-                    if dimension.reset is WindowReset.FIXED:
+                    if wall_bounds is not None:
+                        if not (wall_bounds[0] <= wall_at < wall_bounds[1]):
+                            continue
+                    elif dimension.reset is WindowReset.FIXED:
                         if window.bucket_of(mono_at) != window.bucket_of(now):
                             continue
                     elif now - mono_at >= dimension.window_seconds:
                         continue
 
                     window.entries.append(
-                        _Entry(at=mono_at, reserved=reserved, actual=actual_value)
+                        _Entry(
+                            at=mono_at,
+                            reserved=reserved,
+                            actual=actual_value,
+                            wall_at=wall_at,
+                        )
                     )
                     restored += 1
         return restored

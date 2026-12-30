@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Free LLM Router — Admin</title>
+  <link rel="stylesheet" href="/admin/static/app.css">
+  <script src="/admin/static/htmx.min.js" defer></script>
+  <script src="/admin/static/app.js" defer></script>
+</head>
+<body data-page="{{ active_page }}">
+  <header class="topbar">
+    <div class="brand">Free LLM Router</div>
+    <nav class="nav" aria-label="Admin sections">
+      <a href="/admin/overview" class="{% if active_page == 'overview' %}active{% endif %}">Overview</a>
+      <a href="/admin/keys" class="{% if active_page == 'keys' %}active{% endif %}">Keys</a>
+      <a href="/admin/providers" class="{% if active_page == 'providers' %}active{% endif %}">Providers &amp; Models</a>
+      <a href="/admin/quotas" class="{% if active_page == 'quotas' %}active{% endif %}">Quotas &amp; Cooldowns</a>
+      <a href="/admin/routing" class="{% if active_page == 'routing' %}active{% endif %}">Routing Policy</a>
+      <a href="/admin/decisions" class="{% if active_page == 'decisions' %}active{% endif %}">Decisions</a>
+      <a href="/admin/audit" class="{% if active_page == 'audit' %}active{% endif %}">Audit Log</a>
+    </nav>
+    <div class="inline-actions">
+      <span id="nav-revision" class="muted mono"></span>
+      <button id="sign-out-btn" type="button" class="hidden">Sign out</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <div id="global-banner" class="banner hidden" role="status">
+      <span id="global-banner-text"></span>
+      <span class="inline-actions">
+        <a id="global-banner-link" class="hidden" href="/admin/providers#health-check-panel"></a>
+        <button id="global-banner-refresh" type="button" class="hidden">Refresh</button>
+      </span>
+    </div>
+
+    <section id="auth-gate" class="card auth-gate">
+      <h2>Admin API Authentication</h2>
+      <p class="muted">
+        Enter the Admin API bearer token for this session. The token is stored only in
+        <code>sessionStorage</code> for this browser tab and sent as
+        <code>Authorization: Bearer</code>.
+      </p>
+      <form id="auth-form" autocomplete="off">
+        <div class="form-row">
+          <div>
+            <label for="admin-token-input">Bearer Token</label>
+            <input id="admin-token-input" type="password" autocomplete="off" required>
+          </div>
+        </div>
+        <button type="submit" class="primary">Sign in</button>
+      </form>
+      <p id="auth-error" class="muted hidden"></p>
+    </section>
+
+    <div id="app-content" class="hidden">
+      {% block content %}{% endblock %}
+    </div>
+  </main>
+
+  <div id="modal-root" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal">
+      <div class="section-header">
+        <h3 id="modal-title"></h3>
+        <button id="modal-close" type="button">Close</button>
+      </div>
+      <div id="modal-body"></div>
+    </div>
+  </div>
+</body>
+</html>

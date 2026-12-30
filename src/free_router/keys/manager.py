@@ -226,6 +226,7 @@ class KeyManager:
         """
         self._secret_store = secret_store
         overrides = dict(managed_overrides or {})
+        self._managed_overrides: dict[tuple[str, str], bool] = overrides
         self._env_secrets: dict[tuple[str, str], SecretStr] = {}
         self._pools: dict[tuple[str, str], _Pool] = {}
 
@@ -284,6 +285,44 @@ class KeyManager:
         if pool is None:
             return ()
         return tuple(key.alias for key in pool.keys)
+
+    def lookup_key(self, provider: str, model_id: str, alias: str) -> KeyDescriptor | None:
+        """Return the :class:`KeyDescriptor` for ``(provider, model_id, alias)`` if present."""
+        pool = self._pools.get((provider, model_id))
+        if pool is None:
+            return None
+        for key in pool.keys:
+            if key.alias == alias:
+                return key.to_descriptor()
+        return None
+
+    async def resolve_provider_key(self, provider: str, alias: str) -> KeyRef | None:
+        """Resolve a provider-level credential by alias across pools or managed store.
+
+        Used by provider health checks when ``model_id`` is omitted (e.g. a newly
+        registered template provider with no models configured yet). Managed
+        overrides take precedence over environment keys and never fall back to
+        environment material when disabled or undecryptable.
+        """
+        for (prov, _model_id), pool in self._pools.items():
+            if prov == provider:
+                for slot in pool.keys:
+                    if slot.alias == alias:
+                        return await self.resolve_key(slot.to_descriptor())
+
+        pair = (provider, alias)
+        if pair in self._managed_overrides:
+            if not self._managed_overrides[pair]:
+                raise ManagedKeyDisabledError(provider, alias)
+            if self._secret_store is None:
+                raise ManagedKeyNotFoundError(provider, alias)
+            secret = await self._secret_store.resolve_plaintext(provider, alias)
+            return KeyRef(alias=alias, provider=provider, model_id="", secret=secret)
+
+        env_secret = self._env_secrets.get(pair)
+        if env_secret is not None:
+            return KeyRef(alias=alias, provider=provider, model_id="", secret=env_secret)
+        return None
 
     def is_suspended(self, provider: str, model_id: str, alias: str) -> bool:
         """True when a credential has been taken out of rotation."""

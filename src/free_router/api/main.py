@@ -15,7 +15,6 @@ import contextlib
 import logging
 import os
 import time
-import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from typing import Any
@@ -24,6 +23,7 @@ import httpx
 from fastapi import FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncEngine
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -67,7 +67,7 @@ from free_router.core.exceptions import (
     UnsupportedModelError,
     ValidationError,
 )
-from free_router.core.logging import configure_logging, log_context
+from free_router.core.logging import configure_logging, log_context, normalize_request_id
 from free_router.core.snapshot import (
     RuntimeSnapshot,
     build_candidate_snapshot,
@@ -80,6 +80,9 @@ from free_router.db.engine import DatabaseInitializationError, init_db_engine
 from free_router.keys.keyring import KeyRing, load_key_ring_from_env
 from free_router.keys.manager import KeyManager
 from free_router.keys.store import SecretStore
+from free_router.providers.health_check import HealthCheckState
+from free_router.providers.pacing import ProviderPacer
+from free_router.providers.templates import load_template_catalog
 from free_router.quota.breaker import ContextBreaker
 from free_router.quota.cooldown import CooldownManager
 from free_router.quota.dimensions import QuotaDimension
@@ -91,10 +94,16 @@ from free_router.quota.tracker import QuotaTracker
 from free_router.storage import QuotaRepository
 from free_router.storage.protocol import StorageBackend
 from free_router.storage.sqlite import SqliteStorageBackend
+from free_router.ui.routes import UI_STATIC_DIR, ui_router
 
 logger = logging.getLogger(__name__)
 
 REQUEST_ID_HEADER = "X-Request-ID"
+
+ADMIN_CSP = (
+    "default-src 'self'; script-src 'self'; style-src 'self'; "
+    "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'"
+)
 
 CONNECT_TIMEOUT_SECONDS = 0.25
 """How long a TCP+TLS connection to a provider may take.
@@ -231,6 +240,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         await recorder.restore()
         app.state.telemetry_recorder = recorder
 
+    app.state.template_catalog = await _startup_step("config_invalid", _load_template_catalog)
+    app.state.provider_pacer = ProviderPacer()
+    app.state.health_check_state = HealthCheckState()
+
     managed_records = await _startup_step("config_invalid", lambda: _load_managed_configs(storage))
     managed_keys = await _startup_step("key_ring_invalid", lambda: _load_managed_keys(storage))
     current_revision = await _startup_step(
@@ -247,6 +260,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             quota_store=quota_store,
             http_client=app.state.http_client,
             telemetry=app.state.telemetry_recorder,
+            pacer=app.state.provider_pacer,
         ),
     )
     app.state.runtime_snapshot = initial_snapshot
@@ -268,6 +282,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         http_client=app.state.http_client,
         telemetry=app.state.telemetry_recorder,
         audit_retention_days=initial_snapshot.config.audit_retention_days,
+        template_catalog=app.state.template_catalog,
+        pacer=app.state.provider_pacer,
+        health_state=app.state.health_check_state,
     )
     secret_store.set_decrypt_failure_hook(admin_service.record_decrypt_failure)
     app.state.admin_service = admin_service
@@ -354,6 +371,11 @@ async def _load_config(*, resolve_keys: bool = True) -> Config:
     return load_config(resolve_keys=resolve_keys)
 
 
+async def _load_template_catalog() -> Any:
+    """Load packaged and optional operator provider template catalog."""
+    return load_template_catalog()
+
+
 async def _load_key_ring() -> KeyRing:
     """Load runtime master key ring from environment or mounted JSON file."""
     return load_key_ring_from_env()
@@ -409,6 +431,7 @@ async def _build_initial_snapshot(
     quota_store: QuotaRepository,
     http_client: httpx.AsyncClient,
     telemetry: TelemetryRecorder | None,
+    pacer: ProviderPacer | None = None,
 ) -> RuntimeSnapshot:
     effective, _providers = build_effective_config(base_config, managed_records)
     quota = QuotaTracker(
@@ -433,6 +456,7 @@ async def _build_initial_snapshot(
         breaker=breaker,
         http_client=http_client,
         telemetry=telemetry,
+        pacer=pacer,
     )
 
 
@@ -634,7 +658,8 @@ async def request_context_middleware(
     which the formatter omits, so a request that failed before reaching a
     provider still logs cleanly.
     """
-    request_id = request.headers.get(REQUEST_ID_HEADER.lower()) or uuid.uuid4().hex
+    request_id = normalize_request_id(request.headers.get(REQUEST_ID_HEADER.lower()))
+    request.state.request_id = request_id
     request.app.state.request_id = request_id
     reset_rejection_marker()
     started = time.perf_counter()
@@ -657,6 +682,7 @@ async def request_context_middleware(
 
         latency_ms = round((time.perf_counter() - started) * 1000, 3)
         response.headers[REQUEST_ID_HEADER] = request_id
+        _apply_ui_security_headers(request.url.path, response)
         with log_context(
             model=getattr(request.state, "model", None),
             provider=getattr(request.state, "provider", None),
@@ -685,7 +711,9 @@ async def _audit_central_rejection(request: Request, *, code: str) -> None:
     service: AdminService | None = getattr(request.app.state, "admin_service", None)
     if service is None:
         return
-    correlation = getattr(request.app.state, "request_id", None)
+    correlation = getattr(request.state, "request_id", None)
+    if not isinstance(correlation, str) or not correlation:
+        correlation = getattr(request.app.state, "request_id", None)
     if not isinstance(correlation, str) or not correlation:
         correlation = "unknown"
     if rejection_was_recorded(correlation):
@@ -803,10 +831,22 @@ def _envelope(message: str, error_type: str, code: str) -> dict[str, Any]:
 
 def _admin_envelope(request: Request, code: str, message: str) -> dict[str, Any]:
     """Build the Admin API error envelope; never echoes request input."""
-    request_id = getattr(request.app.state, "request_id", None)
+    request_id = getattr(request.state, "request_id", None)
     if not isinstance(request_id, str) or not request_id:
-        request_id = request.headers.get(REQUEST_ID_HEADER.lower()) or uuid.uuid4().hex
+        request_id = getattr(request.app.state, "request_id", None)
+    if not isinstance(request_id, str) or not request_id:
+        request_id = normalize_request_id(request.headers.get(REQUEST_ID_HEADER.lower()))
     return {"error": {"code": code, "message": message, "request_id": request_id}}
+
+
+def _apply_ui_security_headers(path: str, response: Response) -> None:
+    """Attach strict CSP and framing headers to ``/admin`` UI and static assets."""
+    if path == "/admin" or (path.startswith("/admin/") and not path.startswith("/admin/v1")):
+        response.headers["Content-Security-Policy"] = ADMIN_CSP
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        if not path.startswith("/admin/static/"):
+            response.headers["Cache-Control"] = "no-store"
 
 
 def create_app() -> FastAPI:
@@ -816,6 +856,8 @@ def create_app() -> FastAPI:
     register_exception_handlers(app)
     app.include_router(health_router)
     app.include_router(admin_router)
+    app.mount("/admin/static", StaticFiles(directory=str(UI_STATIC_DIR)), name="admin_static")
+    app.include_router(ui_router)
     app.include_router(models_router)
     app.include_router(router)
     return app
