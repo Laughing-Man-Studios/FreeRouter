@@ -179,3 +179,200 @@ async def test_openai_compat_unary_and_streaming_and_errors() -> None:
                 _key(),
             )
         assert exc_503.value.retryable is True
+
+
+@respx.mock
+async def test_openai_compat_malformed_responses_and_list_models() -> None:
+    tpl = _template()
+    async with httpx.AsyncClient() as client:
+        adapter = OpenAICompatibleAdapter(template=tpl, http_client=client)
+
+        # Malformed unary tool call (function: null) -> ProviderServerError(invalid_response)
+        for bad_body in (
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "tool_calls": [{"id": "1", "function": None}],
+                        }
+                    }
+                ]
+            },
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "tool_calls": [{"id": "1", "function": {"name": 123}}],
+                        }
+                    }
+                ]
+            },
+            {"choices": [{"message": {"role": "assistant", "tool_calls": "bad"}}]},
+            {"choices": "not-a-list"},
+        ):
+            respx.post("https://api.acme.test/v1/chat/completions").mock(
+                return_value=httpx.Response(200, json=bad_body)
+            )
+            with pytest.raises(ProviderServerError) as exc:
+                await adapter.chat_completion(
+                    NormalizedRequest(
+                        model="acme/acme-1", messages=[{"role": "user", "content": "x"}]
+                    ),
+                    "acme-1",
+                    _key(),
+                )
+            assert exc.value.failure_kind == "invalid_response"
+
+        # Malformed streaming tool_calls delta -> ProviderServerError(invalid_response)
+        bad_sse = (
+            'data: {"choices":[{"delta":{"tool_calls":'
+            '[{"index":0,"id":"c1","function":{"name":123}}]}}]}\n\n'
+            "data: [DONE]\n\n"
+        )
+        respx.post("https://api.acme.test/v1/chat/completions").mock(
+            return_value=httpx.Response(
+                200, headers={"content-type": "text/event-stream"}, text=bad_sse
+            )
+        )
+        with pytest.raises(ProviderServerError) as s_exc:
+            async for _ in adapter.stream_chat_completion(
+                NormalizedRequest(
+                    model="acme/acme-1", messages=[{"role": "user", "content": "x"}], stream=True
+                ),
+                "acme-1",
+                _key(),
+            ):
+                pass
+        assert s_exc.value.failure_kind == "invalid_response"
+
+        # Malformed SSE JSON -> ProviderServerError(invalid_response)
+        respx.post("https://api.acme.test/v1/chat/completions").mock(
+            return_value=httpx.Response(
+                200, headers={"content-type": "text/event-stream"}, text="data: {bad\n\n"
+            )
+        )
+        with pytest.raises(ProviderServerError) as sse_exc:
+            async for _ in adapter.stream_chat_completion(
+                NormalizedRequest(
+                    model="acme/acme-1", messages=[{"role": "user", "content": "x"}], stream=True
+                ),
+                "acme-1",
+                _key(),
+            ):
+                pass
+        assert sse_exc.value.failure_kind == "invalid_response"
+
+        # list_models valid vs malformed payloads
+        respx.get("https://api.acme.test/v1/models").mock(
+            return_value=httpx.Response(200, json={"data": [{"id": "m1"}, {"id": "m2"}]})
+        )
+        assert await adapter.list_models(_key()) == ["m1", "m2"]
+
+        for bad_models in ({}, {"data": "nope"}, {"data": [{"name": "missing-id"}]}, ["list"]):
+            respx.get("https://api.acme.test/v1/models").mock(
+                return_value=httpx.Response(200, json=bad_models)
+            )
+            with pytest.raises(ProviderServerError) as m_exc:
+                await adapter.list_models(_key())
+            assert m_exc.value.failure_kind == "invalid_response"
+
+
+@respx.mock
+async def test_openai_compat_vision_tool_history_and_quirks() -> None:
+    tpl = _template(
+        quirks={
+            "supports_system_role": False,
+            "include_usage_in_stream": "never",
+            "retry_after_header": "X-Custom-Retry",
+            "error_envelope_variant": "message_only",
+        }
+    )
+    captured: list[dict[str, object]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        import json
+
+        captured.append(json.loads(request.content.decode("utf-8")))
+        if captured[-1].get("stream"):
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                text='data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n',
+            )
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"role": "assistant", "content": "done"}}]},
+        )
+
+    respx.post("https://api.acme.test/v1/chat/completions").mock(side_effect=_handler)
+    async with httpx.AsyncClient() as client:
+        adapter = OpenAICompatibleAdapter(template=tpl, http_client=client)
+        req = NormalizedRequest(
+            model="acme/acme-1",
+            messages=[
+                {"role": "system", "content": "Be terse."},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Look"},
+                        {"type": "input_image", "input_image": "data:image/png;base64,AA=="},
+                    ],
+                },
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {"name": "ping", "arguments": "{}"},
+                            "extra_content": {"google": {"thought_signature": "sig"}},
+                        }
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "call_1", "name": "ping", "content": "pong"},
+            ],
+        )
+        await adapter.chat_completion(req, "acme-1", _key())
+        sent_msgs = captured[0]["messages"]
+        assert isinstance(sent_msgs, list)
+        # System folded into first user message; no system role sent.
+        assert all(m["role"] != "system" for m in sent_msgs)
+        assert sent_msgs[0]["content"][0] == {"type": "text", "text": "Be terse."}
+        assert sent_msgs[0]["content"][2] == {
+            "type": "image_url",
+            "image_url": {"url": "data:image/png;base64,AA=="},
+        }
+        # Gemini extra_content stripped from assistant tool call.
+        assert "extra_content" not in sent_msgs[1]["tool_calls"][0]
+        assert sent_msgs[2]["role"] == "tool"
+
+        # include_usage_in_stream == "never" omits stream_options even when requested.
+        stream_req = NormalizedRequest(
+            model="acme/acme-1",
+            messages=[{"role": "user", "content": "hi"}],
+            stream=True,
+            include_usage=True,
+        )
+        _ = [c async for c in adapter.stream_chat_completion(stream_req, "acme-1", _key())]
+        assert "stream_options" not in captured[1]
+
+        # Custom retry_after_header + message_only error envelope.
+        respx.post("https://api.acme.test/v1/chat/completions").mock(
+            return_value=httpx.Response(
+                429,
+                headers={"X-Custom-Retry": "7"},
+                json={"message": "slow down", "code": "rate_capped"},
+            )
+        )
+        with pytest.raises(ProviderRateLimitError) as r_exc:
+            await adapter.chat_completion(
+                NormalizedRequest(model="acme/acme-1", messages=[{"role": "user", "content": "x"}]),
+                "acme-1",
+                _key(),
+            )
+        assert r_exc.value.retry_after == 7.0
+        assert r_exc.value.provider_code == "rate_capped"
+        assert "slow down" not in str(r_exc.value)

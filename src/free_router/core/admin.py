@@ -911,14 +911,14 @@ class AdminService:
                     resource_type=ManagedResourceType.PROVIDER.value,
                     resource_key=tpl.name,
                     value={"enabled": False},
-                    revision=expected_revision + 2,
+                    revision=expected_revision + 1,
                     created_at=now,
                     updated_at=now,
                 )
             )
             try:
                 candidate = self._build_candidate(
-                    revision=expected_revision + 2,
+                    revision=expected_revision + 1,
                     managed_records=simulated,
                     managed_keys=existing_keys,
                 )
@@ -934,20 +934,23 @@ class AdminService:
 
             try:
                 async with self._storage.transaction() as uow:
-                    rec_tpl = await uow.configs.upsert(
-                        resource_type=ManagedResourceType.PROVIDER_TEMPLATE.value,
-                        resource_key=tpl.name,
-                        value=snapshot_value,
+                    recs = await uow.configs.upsert_many(
+                        records=[
+                            (
+                                ManagedResourceType.PROVIDER_TEMPLATE.value,
+                                tpl.name,
+                                snapshot_value,
+                            ),
+                            (
+                                ManagedResourceType.PROVIDER.value,
+                                tpl.name,
+                                {"enabled": False},
+                            ),
+                        ],
                         expected_revision=expected_revision,
                         now=now,
                     )
-                    rec_pol = await uow.configs.upsert(
-                        resource_type=ManagedResourceType.PROVIDER.value,
-                        resource_key=tpl.name,
-                        value={"enabled": False},
-                        expected_revision=rec_tpl.revision,
-                        now=now,
-                    )
+                    new_rev = recs[0].revision
                     await uow.audit.append(
                         AuditEventInput(
                             occurred_at=now,
@@ -957,7 +960,7 @@ class AdminService:
                             resource_id=tpl.name,
                             outcome=AuditOutcome.SUCCESS,
                             correlation_id=correlation_id,
-                            revision=rec_pol.revision,
+                            revision=new_rev,
                             changed_fields=("template_snapshot", "enabled"),
                         )
                     )
@@ -977,7 +980,7 @@ class AdminService:
             self._health_state.invalidate(tpl.name)
             await self._apply_snapshot_and_trackers(candidate)
             view = await self._build_provider_view(tpl.name, candidate)
-            view["revision"] = rec_pol.revision
+            view["revision"] = new_rev
             return view
 
     async def run_provider_health_check(
@@ -1001,6 +1004,7 @@ class AdminService:
                 "model_id is required when completion, streaming, or tool probes are enabled.",
                 code="model_id_required",
             )
+        model_cfg = None
         if model_id is not None:
             model_cfg = snap.config.model_by_id(model_id)
             if model_cfg is None:
@@ -1012,12 +1016,18 @@ class AdminService:
                     f"Model '{model_id}' belongs to provider '{model_cfg.provider}', not '{prov}'.",
                     code="provider_mismatch",
                 )
-            if key_alias is not None and key_alias not in model_cfg.key_aliases:
-                if (prov, key_alias) not in snap.managed_keys:
-                    raise AdminNotFoundError(
-                        f"Key alias '{key_alias}' was not found for provider '{prov}'.",
-                        code="key_not_found",
-                    )
+        if key_alias is not None:
+            known_aliases = {alias for p, alias in snap.managed_keys if p == prov}
+            for model in snap.config.models:
+                if model.provider == prov:
+                    known_aliases.update(model.key_aliases)
+            if model_cfg is not None:
+                known_aliases.update(model_cfg.key_aliases)
+            if key_alias not in known_aliases and not self._env_key_exists(prov, key_alias):
+                raise AdminNotFoundError(
+                    f"Key alias '{key_alias}' was not found for provider '{prov}'.",
+                    code="key_not_found",
+                )
 
         report = await run_health_check(
             provider=prov,

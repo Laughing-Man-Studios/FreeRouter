@@ -15,6 +15,7 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx
+from pydantic import ValidationError
 
 from free_router.core.debug_logging import debug_payload
 from free_router.core.exceptions import (
@@ -258,30 +259,72 @@ def _usage_from_raw(raw: dict[str, Any]) -> TokenUsage | None:
     )
 
 
+def _invalid_response(message: str, *, http_status: int | None = 200) -> ProviderServerError:
+    return ProviderServerError(
+        message,
+        http_status=http_status,
+        failure_kind="invalid_response",
+    )
+
+
 def _chunk_from_event(event: dict[str, Any]) -> NormalizedChunk | None:
     delta = ""
     finish_reason: FinishReason | None = None
     tool_call_deltas: list[ToolCallDelta] | None = None
 
     choices = event.get("choices") or []
-    if choices and isinstance(choices[0], dict):
+    if not isinstance(choices, list):
+        raise _invalid_response("The upstream provider returned an unexpected stream chunk shape.")
+    if choices:
         choice = choices[0]
+        if not isinstance(choice, dict):
+            raise _invalid_response(
+                "The upstream provider returned an unexpected stream choice shape."
+            )
         delta_block = choice.get("delta")
         if isinstance(delta_block, dict):
             content = delta_block.get("content")
             if isinstance(content, str):
                 delta = content
             raw_tool_calls = delta_block.get("tool_calls")
-            if isinstance(raw_tool_calls, list):
-                tool_call_deltas = [
-                    ToolCallDelta(
-                        index=tc.get("index", idx),
-                        id=tc.get("id"),
-                        function=tc.get("function"),
+            if raw_tool_calls is not None:
+                if not isinstance(raw_tool_calls, list):
+                    raise _invalid_response(
+                        "The upstream provider returned malformed streaming tool calls."
                     )
-                    for idx, tc in enumerate(raw_tool_calls)
-                    if isinstance(tc, dict)
-                ]
+                parsed_deltas: list[ToolCallDelta] = []
+                for idx, tc in enumerate(raw_tool_calls):
+                    if not isinstance(tc, dict):
+                        raise _invalid_response(
+                            "The upstream provider returned a malformed streaming tool call."
+                        )
+                    tc_index = tc.get("index", idx)
+                    if not isinstance(tc_index, int) or isinstance(tc_index, bool):
+                        raise _invalid_response(
+                            "The upstream provider returned a malformed tool call index."
+                        )
+                    tc_id = tc.get("id")
+                    if tc_id is not None and not isinstance(tc_id, str):
+                        raise _invalid_response(
+                            "The upstream provider returned a malformed tool call id."
+                        )
+                    tc_func = tc.get("function")
+                    if tc_func is not None:
+                        if not isinstance(tc_func, dict) or not all(
+                            isinstance(k, str) and isinstance(v, str) for k, v in tc_func.items()
+                        ):
+                            raise _invalid_response(
+                                "The upstream provider returned a malformed tool call function."
+                            )
+                    try:
+                        parsed_deltas.append(
+                            ToolCallDelta(index=tc_index, id=tc_id, function=tc_func)
+                        )
+                    except ValidationError as exc:
+                        raise _invalid_response(
+                            "The upstream provider returned a malformed streaming tool call."
+                        ) from exc
+                tool_call_deltas = parsed_deltas
         raw_finish_reason = choice.get("finish_reason")
         if raw_finish_reason:
             finish_reason = _FINISH_REASON_MAP.get(str(raw_finish_reason).lower(), "stop")
@@ -289,53 +332,67 @@ def _chunk_from_event(event: dict[str, Any]) -> NormalizedChunk | None:
     usage = _usage_from_raw(event)
     if not delta and finish_reason is None and usage is None and not tool_call_deltas:
         return None
-    return NormalizedChunk(
-        delta=delta,
-        finish_reason=finish_reason,
-        usage=usage,
-        tool_call_deltas=tool_call_deltas,
-    )
+    try:
+        return NormalizedChunk(
+            delta=delta,
+            finish_reason=finish_reason,
+            usage=usage,
+            tool_call_deltas=tool_call_deltas,
+        )
+    except ValidationError as exc:
+        raise _invalid_response(
+            "The upstream provider returned an unexpected stream chunk shape."
+        ) from exc
 
 
 def from_openai_compat_response(raw: dict[str, Any], provider_model_id: str) -> NormalizedResponse:
     """Translate an OpenAI-compatible JSON completion body to :class:`NormalizedResponse`."""
-    choices = raw.get("choices") or []
-    if not choices:
-        raise ProviderServerError(
-            "The upstream provider returned no completion choices.",
-            http_status=200,
-            failure_kind="invalid_response",
-        )
+    choices = raw.get("choices")
+    if not isinstance(choices, list) or not choices:
+        raise _invalid_response("The upstream provider returned no completion choices.")
     choice = choices[0]
     if not isinstance(choice, dict):
-        raise ProviderServerError(
-            "The upstream provider returned an unexpected response shape.",
-            http_status=200,
-            failure_kind="invalid_response",
-        )
+        raise _invalid_response("The upstream provider returned an unexpected response shape.")
     message = choice.get("message")
     if not isinstance(message, dict):
-        raise ProviderServerError(
-            "The upstream provider returned a choice without a message.",
-            http_status=200,
-            failure_kind="invalid_response",
-        )
+        raise _invalid_response("The upstream provider returned a choice without a message.")
 
     raw_tool_calls = message.get("tool_calls")
     tool_calls: list[ToolCall] | None = None
-    if isinstance(raw_tool_calls, list):
-        tool_calls = [
-            ToolCall(
-                id=tc.get("id", ""),
-                type="function",
-                function={
-                    "name": tc.get("function", {}).get("name", ""),
-                    "arguments": tc.get("function", {}).get("arguments", "{}"),
-                },
-            )
-            for tc in raw_tool_calls
-            if isinstance(tc, dict)
-        ]
+    if raw_tool_calls is not None:
+        if not isinstance(raw_tool_calls, list):
+            raise _invalid_response("The upstream provider returned malformed tool calls.")
+        parsed_calls: list[ToolCall] = []
+        for tc in raw_tool_calls:
+            if not isinstance(tc, dict):
+                raise _invalid_response("The upstream provider returned a malformed tool call.")
+            tc_id = tc.get("id", "")
+            if not isinstance(tc_id, str):
+                raise _invalid_response("The upstream provider returned a malformed tool call id.")
+            func = tc.get("function")
+            if not isinstance(func, dict):
+                raise _invalid_response(
+                    "The upstream provider returned a tool call without a function object."
+                )
+            func_name = func.get("name", "")
+            func_args = func.get("arguments", "{}")
+            if not isinstance(func_name, str) or not isinstance(func_args, str):
+                raise _invalid_response(
+                    "The upstream provider returned malformed tool call function fields."
+                )
+            try:
+                parsed_calls.append(
+                    ToolCall(
+                        id=tc_id,
+                        type="function",
+                        function={"name": func_name, "arguments": func_args},
+                    )
+                )
+            except ValidationError as exc:
+                raise _invalid_response(
+                    "The upstream provider returned a malformed tool call."
+                ) from exc
+        tool_calls = parsed_calls
 
     content = message.get("content")
     if content is not None and not isinstance(content, str):
@@ -349,13 +406,18 @@ def from_openai_compat_response(raw: dict[str, Any], provider_model_id: str) -> 
     if tool_calls and finish_reason == "stop":
         finish_reason = "tool_calls"
 
-    return NormalizedResponse(
-        content=content,
-        model_used=provider_model_id,
-        finish_reason=finish_reason,
-        usage=_usage_from_raw(raw),
-        tool_calls=tool_calls or None,
-    )
+    try:
+        return NormalizedResponse(
+            content=content,
+            model_used=provider_model_id,
+            finish_reason=finish_reason,
+            usage=_usage_from_raw(raw),
+            tool_calls=tool_calls or None,
+        )
+    except ValidationError as exc:
+        raise _invalid_response(
+            "The upstream provider returned an unexpected response shape."
+        ) from exc
 
 
 class OpenAICompatibleAdapter:
@@ -420,18 +482,30 @@ class OpenAICompatibleAdapter:
         try:
             decoded: Any = response.json()
         except ValueError as exc:
-            raise ProviderServerError(
+            raise _invalid_response(
                 "The upstream provider returned an invalid models list.",
-                failure_kind="invalid_response",
+                http_status=response.status_code,
             ) from exc
-        data = decoded.get("data") if isinstance(decoded, dict) else None
-        if not isinstance(data, list):
-            return []
-        return [
-            str(item["id"])
-            for item in data
-            if isinstance(item, dict) and isinstance(item.get("id"), str)
-        ]
+        if not isinstance(decoded, dict) or not isinstance(decoded.get("data"), list):
+            raise _invalid_response(
+                "The upstream provider returned an invalid models list.",
+                http_status=response.status_code,
+            )
+        models: list[str] = []
+        for item in decoded["data"]:
+            if not isinstance(item, dict):
+                raise _invalid_response(
+                    "The upstream provider returned a malformed model entry.",
+                    http_status=response.status_code,
+                )
+            model_id = item.get("id")
+            if not isinstance(model_id, str) or not model_id.strip():
+                raise _invalid_response(
+                    "The upstream provider returned a malformed model entry.",
+                    http_status=response.status_code,
+                )
+            models.append(model_id)
+        return models
 
     async def chat_completion(
         self, request: NormalizedRequest, provider_model_id: str, key: KeyRef

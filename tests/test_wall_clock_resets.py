@@ -167,3 +167,62 @@ async def test_reconfigure_changes_identity_on_timezone_change() -> None:
         output_token_assumption=128,
     )
     assert tracker.used("google", "m1", DimensionResource.REQUESTS) == 0.0
+
+
+async def test_fall_back_25h_day_prune_retains_live_bucket_entries() -> None:
+    """During a 25-hour fall-back day, prune() must not drop entries >24h old inside the bucket."""
+    dim = _daily_la_dim(limit=300.0)
+    # 2026-11-01 07:05 UTC is 2026-11-01 00:05 PDT (start of 25-hour day).
+    # 2026-11-02 07:30 UTC is 2026-11-01 23:30 PST (24h25m later, SAME local day!).
+    early = datetime(2026, 11, 1, 7, 5, tzinfo=UTC).timestamp()
+    late = datetime(2026, 11, 2, 7, 30, tzinfo=UTC).timestamp()
+    mono = [100.0]
+    wall = [early]
+
+    tracker = QuotaTracker(
+        {("google", "m1"): (dim,)},
+        clock=lambda: mono[0],
+        wall_clock=lambda: wall[0],
+    )
+    # Exceed _PRUNE_THRESHOLD (256) so prune() actually runs on reservation.
+    for _ in range(258):
+        assert await tracker.reserve("google", "m1", 1) is not None
+
+    wall[0] = late
+    mono[0] = 100.0 + (late - early)
+    assert await tracker.reserve("google", "m1", 1) is not None
+    # All 259 entries are in the same 25-hour local day bucket and must remain counted.
+    assert tracker.used("google", "m1", DimensionResource.REQUESTS) == 259.0
+    assert tracker.available("google", "m1") is True
+    assert tracker.daily_requests_exhausted("google", "m1") is False
+
+
+async def test_import_windows_discards_mismatched_reset_at() -> None:
+    """Persisted usage whose reset_at does not match the current boundary is discarded."""
+    la_dim = _daily_la_dim(limit=1.0)
+    utc_dim = QuotaDimension(
+        resource=DimensionResource.REQUESTS,
+        limit=1.0,
+        window_seconds=SECONDS_PER_DAY,
+        reset=WindowReset.FIXED,
+        provenance=Provenance.MEASURED,
+        reset_timezone="UTC",
+        reset_time_of_day="00:00",
+    )
+    now_wall = datetime(2026, 5, 1, 12, 0, tzinfo=UTC).timestamp()
+    tracker = QuotaTracker(
+        {("google", "m1"): (la_dim,)},
+        clock=lambda: 100.0,
+        wall_clock=lambda: now_wall,
+    )
+    assert await tracker.reserve("google", "m1", 1) is not None
+    exported = tracker.export_windows()
+
+    # Restoring LA-boundary rows under a UTC configuration must discard them.
+    restored = QuotaTracker(
+        {("google", "m1"): (utc_dim,)},
+        clock=lambda: 10.0,
+        wall_clock=lambda: now_wall,
+    )
+    assert restored.import_windows(exported) == 0
+    assert restored.available("google", "m1") is True

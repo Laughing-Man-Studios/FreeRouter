@@ -17,6 +17,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
+from pydantic import SecretStr
 
 from free_router.core.config import key_env_var
 from free_router.core.exceptions import (
@@ -314,27 +315,57 @@ async def run_health_check(
             candidate_aliases = (
                 [key_alias] if key_alias is not None else list(target_model.key_aliases)
             )
+            last_exc: Exception | None = None
+            for alias in candidate_aliases:
+                pool_key = key_manager.lookup_key(provider, lookup_model_id, alias)
+                if pool_key is None:
+                    continue
+                try:
+                    resolved_key = await key_manager.resolve_key(pool_key)
+                    resolved_alias = resolved_key.alias
+                    break
+                except (ManagedKeyDisabledError, ManagedKeyNotFoundError, KeyCryptoError) as exc:
+                    last_exc = exc
+                    continue
         else:
-            lookup_model_id = ""
             if key_alias is not None:
                 candidate_aliases = [key_alias]
             else:
-                candidate_aliases = sorted(
-                    alias for p, alias in snapshot.managed_keys if p == provider
-                ) or ["primary"]
+                model_aliases = {
+                    alias
+                    for model in snapshot.config.models
+                    if model.provider == provider
+                    for alias in model.key_aliases
+                }
+                managed_aliases = {alias for p, alias in snapshot.managed_keys if p == provider}
+                candidate_aliases = sorted(model_aliases | managed_aliases) or ["primary"]
 
-        last_exc: Exception | None = None
-        for alias in candidate_aliases:
-            pool_key = key_manager.lookup_key(provider, lookup_model_id, alias)
-            if pool_key is None:
-                continue
-            try:
-                resolved_key = await key_manager.resolve_key(pool_key)
-                resolved_alias = resolved_key.alias
-                break
-            except (ManagedKeyDisabledError, ManagedKeyNotFoundError, KeyCryptoError) as exc:
-                last_exc = exc
-                continue
+            last_exc = None
+            for alias in candidate_aliases:
+                try:
+                    resolved_key = await key_manager.resolve_provider_key(provider, alias)
+                except (ManagedKeyDisabledError, ManagedKeyNotFoundError, KeyCryptoError) as exc:
+                    last_exc = exc
+                    continue
+                if resolved_key is not None:
+                    resolved_alias = resolved_key.alias
+                    break
+                # Newly registered template providers with no models yet may only
+                # have an environment key set; skip if a managed key record exists
+                # (already handled above by resolve_provider_key).
+                if (provider, alias) not in snapshot.managed_keys:
+                    raw_env = os.environ.get(key_env_var(provider, alias))
+                    if raw_env and raw_env.strip():
+                        from free_router.keys.manager import KeyRef
+
+                        resolved_key = KeyRef(
+                            alias=alias,
+                            provider=provider,
+                            model_id="",
+                            secret=SecretStr(raw_env.strip()),
+                        )
+                        resolved_alias = alias
+                        break
         if resolved_key is None:
             cat = "credentials_missing" if last_exc is None else type(last_exc).__name__
             stages.append(
