@@ -551,6 +551,17 @@ def test_provider_disable_and_enable_apply_immediately_to_models_and_dispatch(
         assert refused.status_code == 503
         assert not route.called
 
+        hc = _admin(
+            client,
+            "POST",
+            "/admin/v1/providers/google/health-check",
+            revision=1,
+            json={"model_id": MODEL, "check_completion": True},
+        )
+        assert hc.status_code == 200, hc.text
+        assert hc.json()["overall_status"] == "pass"
+        assert hc.json()["gating_eligible"] is True
+
         enabled = _admin(
             client,
             "PUT",

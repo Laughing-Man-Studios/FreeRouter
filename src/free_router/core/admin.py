@@ -52,6 +52,16 @@ from free_router.keys.errors import (
 )
 from free_router.keys.store import KeyVersionRotationResult, SecretStore
 from free_router.providers.base import supported_providers
+from free_router.providers.health_check import (
+    HealthCheckState,
+    key_metadata_fingerprint,
+    run_health_check,
+)
+from free_router.providers.pacing import ProviderPacer
+from free_router.providers.templates import (
+    BUILTIN_CUSTOM_PROVIDERS,
+    TemplateCatalog,
+)
 from free_router.quota.breaker import ContextBreaker
 from free_router.quota.cooldown import CooldownManager
 from free_router.quota.dimensions import QuotaDimension
@@ -196,6 +206,9 @@ class AdminService:
         telemetry: TelemetryRecorder | None = None,
         audit_retention_days: int = 90,
         started_at: datetime | None = None,
+        template_catalog: TemplateCatalog | None = None,
+        pacer: ProviderPacer | None = None,
+        health_state: HealthCheckState | None = None,
     ) -> None:
         self._storage = storage
         self._secret_store = secret_store
@@ -210,6 +223,9 @@ class AdminService:
         self._audit_retention_days = audit_retention_days
         self._started_at = started_at or _utc_now()
         self._started_monotonic = time.monotonic()
+        self._template_catalog = template_catalog or TemplateCatalog()
+        self._pacer = pacer
+        self._health_state = health_state or HealthCheckState()
         self._mutation_lock = asyncio.Lock()
 
     @property
@@ -381,6 +397,7 @@ class AdminService:
             http_client=self._http_client,
             telemetry=self._telemetry,
             previous_key_manager=snap.dispatcher.key_manager,
+            pacer=self._pacer,
         )
 
     async def _apply_snapshot_and_trackers(self, candidate: RuntimeSnapshot) -> None:
@@ -410,10 +427,10 @@ class AdminService:
             return "managed"
         return "environment"
 
-    @staticmethod
-    def _validate_provider(provider: str) -> str:
+    def _validate_provider(self, provider: str) -> str:
         cleaned = provider.strip()
-        if cleaned not in supported_providers():
+        registry = self._get_snapshot().provider_registry
+        if cleaned not in supported_providers(registry):
             raise AdminNotFoundError(
                 "Requested provider is not supported.", code="provider_not_found"
             )
@@ -435,7 +452,7 @@ class AdminService:
     async def list_providers(self) -> list[dict[str, Any]]:
         snap = self._get_snapshot()
         result: list[dict[str, Any]] = []
-        for provider in sorted(supported_providers()):
+        for provider in sorted(supported_providers(snap.provider_registry)):
             result.append(await self._build_provider_view(provider, snap))
         return result
 
@@ -452,6 +469,8 @@ class AdminService:
         for p, alias in snap.managed_keys:
             if p == provider:
                 aliases.add(alias)
+        tpl = snap.provider_registry.templates.get(provider)
+        origin = "template" if tpl is not None else "builtin"
         return {
             "provider": provider,
             "enabled": snap.is_provider_enabled(provider),
@@ -459,7 +478,54 @@ class AdminService:
             "models": models,
             "key_aliases": sorted(aliases),
             "managed_key_count": sum(1 for p, _ in snap.managed_keys if p == provider),
+            "origin": origin,
+            "template_status": tpl.status if tpl is not None else None,
+            "pooling_policy": tpl.compliance.pooling_policy if tpl is not None else None,
+            "health_check": self._health_state.summary_for(provider),
         }
+
+    async def list_provider_templates(self) -> dict[str, Any]:
+        snap = self._get_snapshot()
+        rev = await self._storage.configs.current_revision()
+        items: list[dict[str, Any]] = []
+        for tpl in self._template_catalog.list_sorted():
+            registered = tpl.name in snap.provider_registry.templates
+            enabled: bool | None = None
+            if registered or tpl.name in BUILTIN_CUSTOM_PROVIDERS:
+                enabled = snap.is_provider_enabled(tpl.name)
+            items.append(
+                {
+                    "name": tpl.name,
+                    "display_name": tpl.display_name,
+                    "protocol": tpl.protocol,
+                    "status": tpl.status,
+                    "base_url": tpl.base_url,
+                    "pooling_policy": tpl.compliance.pooling_policy,
+                    "registrable": tpl.protocol == "openai_compatible",
+                    "registered": registered,
+                    "enabled": enabled,
+                }
+            )
+        return {"templates": items, "revision": rev}
+
+    async def get_provider_template(self, name: str) -> dict[str, Any]:
+        tpl = self._template_catalog.get(name.strip())
+        if tpl is None:
+            raise AdminNotFoundError(
+                f"Provider template '{name}' was not found.", code="template_not_found"
+            )
+        snap = self._get_snapshot()
+        rev = await self._storage.configs.current_revision()
+        registered = tpl.name in snap.provider_registry.templates
+        enabled: bool | None = None
+        if registered or tpl.name in BUILTIN_CUSTOM_PROVIDERS:
+            enabled = snap.is_provider_enabled(tpl.name)
+        payload = tpl.model_dump(mode="json")
+        payload["registrable"] = tpl.protocol == "openai_compatible"
+        payload["registered"] = registered
+        payload["enabled"] = enabled
+        payload["revision"] = rev
+        return payload
 
     async def list_provider_keys(self, provider: str) -> list[dict[str, Any]]:
         prov = self._validate_provider(provider)
@@ -631,7 +697,7 @@ class AdminService:
             "uptime_seconds": round(time.monotonic() - self._started_monotonic, 3),
             "backend": self._storage.backend_name,
             "model_count": len(snap.config.models),
-            "provider_count": len(supported_providers()),
+            "provider_count": len(supported_providers(snap.provider_registry)),
             "managed_key_count": len(snap.managed_keys),
             "routing_enabled": snap.config.routing is not None,
             "telemetry_enabled": self._telemetry is not None,
@@ -750,6 +816,255 @@ class AdminService:
     # Mutations (4-step pipeline: validate -> candidate -> tx+audit -> swap)
     # ------------------------------------------------------------------
 
+    async def register_provider_from_template(
+        self,
+        template_name: str,
+        *,
+        expected_revision: int,
+        correlation_id: str,
+    ) -> dict[str, Any]:
+        cleaned = template_name.strip()
+        async with self._mutation_lock:
+            tpl = self._template_catalog.get(cleaned)
+            if tpl is None:
+                await self._record_rejected(
+                    action="provider.register",
+                    resource_type=ManagedResourceType.PROVIDER_TEMPLATE.value,
+                    resource_id=cleaned,
+                    correlation_id=correlation_id,
+                    reason_code="template_not_found",
+                )
+                raise AdminNotFoundError(
+                    f"Provider template '{cleaned}' was not found.",
+                    code="template_not_found",
+                )
+            if tpl.protocol != "openai_compatible":
+                await self._record_rejected(
+                    action="provider.register",
+                    resource_type=ManagedResourceType.PROVIDER_TEMPLATE.value,
+                    resource_id=tpl.name,
+                    correlation_id=correlation_id,
+                    reason_code="template_not_registrable",
+                )
+                raise AdminValidationError(
+                    f"Template '{tpl.name}' uses protocol '{tpl.protocol}' and cannot be "
+                    "registered via template snapshot.",
+                    code="template_not_registrable",
+                )
+            if tpl.name in BUILTIN_CUSTOM_PROVIDERS:
+                await self._record_rejected(
+                    action="provider.register",
+                    resource_type=ManagedResourceType.PROVIDER_TEMPLATE.value,
+                    resource_id=tpl.name,
+                    correlation_id=correlation_id,
+                    reason_code="provider_exists",
+                )
+                raise AdminConflictError(
+                    f"Provider '{tpl.name}' collides with a built-in custom provider.",
+                    code="provider_exists",
+                )
+
+            snap = self._get_snapshot()
+            is_reregister = tpl.name in snap.provider_registry.templates
+            action = "provider.reregister" if is_reregister else "provider.register"
+            if is_reregister and snap.is_provider_enabled(tpl.name):
+                await self._record_rejected(
+                    action=action,
+                    resource_type=ManagedResourceType.PROVIDER_TEMPLATE.value,
+                    resource_id=tpl.name,
+                    correlation_id=correlation_id,
+                    reason_code="provider_enabled",
+                )
+                raise AdminConflictError(
+                    f"Provider '{tpl.name}' is enabled; disable it before re-registering.",
+                    code="provider_enabled",
+                )
+
+            existing_records = await self._storage.configs.list_all()
+            existing_keys = await self._storage.keys.list_metadata()
+            now = _utc_now()
+            snapshot_value = tpl.model_dump(mode="json")
+            simulated = [
+                r
+                for r in existing_records
+                if not (
+                    r.resource_key == tpl.name
+                    and r.resource_type
+                    in (
+                        ManagedResourceType.PROVIDER_TEMPLATE.value,
+                        ManagedResourceType.PROVIDER.value,
+                    )
+                )
+            ]
+            simulated.append(
+                ManagedConfigRecord(
+                    resource_type=ManagedResourceType.PROVIDER_TEMPLATE.value,
+                    resource_key=tpl.name,
+                    value=snapshot_value,
+                    revision=expected_revision + 1,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+            simulated.append(
+                ManagedConfigRecord(
+                    resource_type=ManagedResourceType.PROVIDER.value,
+                    resource_key=tpl.name,
+                    value={"enabled": False},
+                    revision=expected_revision + 1,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+            try:
+                candidate = self._build_candidate(
+                    revision=expected_revision + 1,
+                    managed_records=simulated,
+                    managed_keys=existing_keys,
+                )
+            except ConfigError as exc:
+                await self._record_rejected(
+                    action=action,
+                    resource_type=ManagedResourceType.PROVIDER_TEMPLATE.value,
+                    resource_id=tpl.name,
+                    correlation_id=correlation_id,
+                    reason_code="validation_error",
+                )
+                raise AdminValidationError(str(exc)) from exc
+
+            try:
+                async with self._storage.transaction() as uow:
+                    recs = await uow.configs.upsert_many(
+                        records=[
+                            (
+                                ManagedResourceType.PROVIDER_TEMPLATE.value,
+                                tpl.name,
+                                snapshot_value,
+                            ),
+                            (
+                                ManagedResourceType.PROVIDER.value,
+                                tpl.name,
+                                {"enabled": False},
+                            ),
+                        ],
+                        expected_revision=expected_revision,
+                        now=now,
+                    )
+                    new_rev = recs[0].revision
+                    await uow.audit.append(
+                        AuditEventInput(
+                            occurred_at=now,
+                            actor="operator",
+                            action=action,
+                            resource_type=ManagedResourceType.PROVIDER_TEMPLATE.value,
+                            resource_id=tpl.name,
+                            outcome=AuditOutcome.SUCCESS,
+                            correlation_id=correlation_id,
+                            revision=new_rev,
+                            changed_fields=("template_snapshot", "enabled"),
+                        )
+                    )
+            except RevisionConflictError as exc:
+                await self._record_rejected(
+                    action=action,
+                    resource_type=ManagedResourceType.PROVIDER_TEMPLATE.value,
+                    resource_id=tpl.name,
+                    correlation_id=correlation_id,
+                    reason_code=exc.code,
+                    revision=exc.actual_revision,
+                )
+                raise AdminConflictError(str(exc), code=exc.code) from exc
+            except StorageError as exc:
+                raise AdminUnavailableError(str(exc), code=exc.code) from exc
+
+            self._health_state.invalidate(tpl.name)
+            await self._apply_snapshot_and_trackers(candidate)
+            view = await self._build_provider_view(tpl.name, candidate)
+            view["revision"] = new_rev
+            return view
+
+    async def run_provider_health_check(
+        self,
+        provider: str,
+        *,
+        model_id: str | None,
+        key_alias: str | None,
+        check_models_list: bool,
+        check_completion: bool,
+        check_streaming: bool,
+        check_tools: bool,
+        bypass_cooldown: bool,
+        correlation_id: str,
+    ) -> dict[str, Any]:
+        prov = self._validate_provider(provider)
+        snap = self._get_snapshot()
+        any_model_probe = check_completion or check_streaming or check_tools
+        if any_model_probe and not model_id:
+            raise AdminValidationError(
+                "model_id is required when completion, streaming, or tool probes are enabled.",
+                code="model_id_required",
+            )
+        model_cfg = None
+        if model_id is not None:
+            model_cfg = snap.config.model_by_id(model_id)
+            if model_cfg is None:
+                raise AdminNotFoundError(
+                    f"Model '{model_id}' was not found.", code="model_not_found"
+                )
+            if model_cfg.provider != prov:
+                raise AdminValidationError(
+                    f"Model '{model_id}' belongs to provider '{model_cfg.provider}', not '{prov}'.",
+                    code="provider_mismatch",
+                )
+        if key_alias is not None:
+            known_aliases = {alias for p, alias in snap.managed_keys if p == prov}
+            for model in snap.config.models:
+                if model.provider == prov:
+                    known_aliases.update(model.key_aliases)
+            if model_cfg is not None:
+                known_aliases.update(model_cfg.key_aliases)
+            if key_alias not in known_aliases and not self._env_key_exists(prov, key_alias):
+                raise AdminNotFoundError(
+                    f"Key alias '{key_alias}' was not found for provider '{prov}'.",
+                    code="key_not_found",
+                )
+
+        report = await run_health_check(
+            provider=prov,
+            snapshot=snap,
+            http_client=self._http_client,
+            pacer=self._pacer,
+            model_id=model_id,
+            key_alias=key_alias,
+            check_models_list=check_models_list,
+            check_completion=check_completion,
+            check_streaming=check_streaming,
+            check_tools=check_tools,
+            bypass_cooldown=bypass_cooldown,
+        )
+        definition_identity = snap.provider_registry.definition_identity(prov)
+        key_fp = key_metadata_fingerprint(prov, snap)
+        self._health_state.record(
+            report,
+            definition_identity=definition_identity,
+            key_fingerprint=key_fp,
+        )
+        await self._append_audit_safe(
+            AuditEventInput(
+                occurred_at=_utc_now(),
+                actor="operator",
+                action="provider.health_check",
+                resource_type=ManagedResourceType.PROVIDER.value,
+                resource_id=prov,
+                outcome=(
+                    AuditOutcome.SUCCESS if report.overall_status == "pass" else AuditOutcome.FAILED
+                ),
+                correlation_id=correlation_id,
+                reason_code=report.overall_status,
+            )
+        )
+        return report.to_dict()
+
     async def set_provider_enabled(
         self,
         provider: str,
@@ -772,6 +1087,28 @@ class AdminService:
                     reason_code=exc.code,
                 )
                 raise
+
+            snap = self._get_snapshot()
+            if enabled and not snap.is_provider_enabled(prov):
+                definition_identity = snap.provider_registry.definition_identity(prov)
+                key_fp = key_metadata_fingerprint(prov, snap)
+                if not self._health_state.has_valid_pass(
+                    prov,
+                    definition_identity=definition_identity,
+                    key_fingerprint=key_fp,
+                ):
+                    await self._record_rejected(
+                        action=action,
+                        resource_type=resource_type,
+                        resource_id=prov,
+                        correlation_id=correlation_id,
+                        reason_code="health_check_required",
+                    )
+                    raise AdminConflictError(
+                        f"Provider '{prov}' requires a passing health check in this process "
+                        "before enabling.",
+                        code="health_check_required",
+                    )
 
             existing_records = await self._storage.configs.list_all()
             existing_keys = await self._storage.keys.list_metadata()
@@ -979,6 +1316,7 @@ class AdminService:
             except StorageError as exc:
                 raise AdminUnavailableError(str(exc), code=exc.code) from exc
 
+            self._health_state.invalidate(prov)
             await self._apply_snapshot_and_trackers(candidate)
             return self._key_meta_view(meta, candidate.managed_keys)
 
@@ -1097,6 +1435,7 @@ class AdminService:
             except StorageError as exc:
                 raise AdminUnavailableError(str(exc), code=exc.code) from exc
 
+            self._health_state.invalidate(prov)
             await self._apply_snapshot_and_trackers(candidate)
             return self._key_meta_view(meta, candidate.managed_keys)
 
@@ -1196,6 +1535,7 @@ class AdminService:
             except StorageError as exc:
                 raise AdminUnavailableError(str(exc), code=exc.code) from exc
 
+            self._health_state.invalidate(prov)
             await self._apply_snapshot_and_trackers(candidate)
             return self._key_meta_view(meta, candidate.managed_keys)
 
@@ -1299,6 +1639,7 @@ class AdminService:
             except StorageError as exc:
                 raise AdminUnavailableError(str(exc), code=exc.code) from exc
 
+            self._health_state.invalidate(prov)
             await self._apply_snapshot_and_trackers(candidate)
             return {
                 "provider": prov,

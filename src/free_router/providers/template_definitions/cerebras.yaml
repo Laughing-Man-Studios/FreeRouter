@@ -1,0 +1,42 @@
+name: cerebras
+display_name: Cerebras
+protocol: openai_compatible
+base_url: https://api.cerebras.ai
+chat_path: /v1/chat/completions
+models_path: /v1/models
+auth_scheme: bearer
+status: draft
+quirks:
+  include_usage_in_stream: when_requested
+  supports_system_role: true
+  error_envelope_variant: openai
+  retry_after_header: Retry-After
+compliance:
+  tos_url: https://www.cerebras.ai/terms-of-service
+  pooling_policy: unknown
+  min_request_interval_ms: 1000
+  notes: >-
+    Candidate free-tier OpenAI-compatible provider. Shipped disabled as draft;
+    verify current terms, rate limits, and model availability before enabling.
+default_capabilities:
+  context_window:
+    value: 8192
+    provenance: assumed
+  supports_streaming:
+    value: true
+    provenance: assumed
+  supports_tools:
+    value: false
+    provenance: assumed
+  supports_vision:
+    value: false
+    provenance: assumed
+  supports_json_schema:
+    value: false
+    provenance: assumed
+default_quota:
+  - resource: requests
+    limit: 30
+    window_seconds: 60
+    reset: rolling
+    provenance: placeholder

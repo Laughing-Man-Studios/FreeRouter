@@ -202,6 +202,31 @@ def test_routing_preview_matches_dispatch_capacity_gates(
             for item in disabled_preview["excluded"]
         )
 
+        with respx.mock:
+            respx.post(
+                "https://generativelanguage.googleapis.com/v1beta/models/"
+                "fast-no-tools:generateContent"
+            ).mock(
+                return_value=httpx.Response(
+                    200,
+                    json={
+                        "candidates": [
+                            {
+                                "content": {"parts": [{"text": "ok"}]},
+                                "finishReason": "STOP",
+                            }
+                        ]
+                    },
+                )
+            )
+            hc = client.post(
+                "/admin/v1/providers/google/health-check",
+                headers=AUTH,
+                json={"model_id": FAST_MODEL, "check_completion": True},
+            )
+            assert hc.status_code == 200, hc.text
+            assert hc.json()["gating_eligible"] is True
+
         enabled = client.put(
             "/admin/v1/providers/google",
             headers=AUTH,

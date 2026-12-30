@@ -48,7 +48,9 @@ from __future__ import annotations
 
 from enum import StrEnum
 
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, field_validator, model_validator
+
+from free_router.quota.wall_clock import parse_time_of_day, validate_timezone
 
 __all__ = [
     "SECONDS_PER_DAY",
@@ -134,6 +136,31 @@ class QuotaDimension(BaseModel):
     window_seconds: float
     reset: WindowReset = WindowReset.ROLLING
     provenance: Provenance
+    reset_timezone: str | None = None
+    reset_time_of_day: str | None = None
+
+    @model_validator(mode="after")
+    def _validate_wall_clock_reset(self) -> QuotaDimension:
+        """Validate optional daily wall-clock reset fields (M7, ADR-0019)."""
+        if self.reset_timezone is None and self.reset_time_of_day is None:
+            return self
+        if self.reset is not WindowReset.FIXED:
+            raise ValueError(
+                "reset_timezone and reset_time_of_day are permitted only when reset='fixed'."
+            )
+        if self.window_seconds != SECONDS_PER_DAY:
+            raise ValueError(
+                "reset_timezone and reset_time_of_day are permitted only when "
+                f"window_seconds == {int(SECONDS_PER_DAY)}, got {self.window_seconds}."
+            )
+        if self.reset_timezone is None:
+            raise ValueError("reset_time_of_day requires reset_timezone to be set.")
+        validate_timezone(self.reset_timezone)
+        if self.reset_time_of_day is None:
+            object.__setattr__(self, "reset_time_of_day", "00:00")
+        else:
+            parse_time_of_day(self.reset_time_of_day)
+        return self
 
     @field_validator("limit")
     @classmethod
@@ -173,6 +200,24 @@ class QuotaDimension(BaseModel):
         return self.resource is DimensionResource.REQUESTS
 
     @property
+    def is_wall_clock_fixed(self) -> bool:
+        """True when this dimension resets on a configured local wall-clock boundary."""
+        return self.reset is WindowReset.FIXED and self.reset_timezone is not None
+
+    @property
+    def identity_key(
+        self,
+    ) -> tuple[DimensionResource, float, WindowReset, str | None, str | None]:
+        """Identity tuple used to preserve or reset live windows on reconfigure."""
+        return (
+            self.resource,
+            self.window_seconds,
+            self.reset,
+            self.reset_timezone,
+            self.reset_time_of_day,
+        )
+
+    @property
     def per_minute(self) -> float:
         """The limit normalised to a per-minute rate.
 
@@ -191,7 +236,11 @@ class QuotaDimension(BaseModel):
         Includes provenance deliberately. An operator reading ``limit=15`` has no
         way to know it is a guess unless the log says so.
         """
+        extra = ""
+        if self.reset_timezone is not None:
+            tod = self.reset_time_of_day or "00:00"
+            extra = f" @ {tod} {self.reset_timezone}"
         return (
             f"{self.limit:g} {self.resource.value}/{self.window_seconds:g}s "
-            f"({self.provenance.value}, {self.reset.value})"
+            f"({self.provenance.value}, {self.reset.value}{extra})"
         )
