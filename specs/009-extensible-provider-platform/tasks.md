@@ -454,16 +454,16 @@ traceability complete, and integration state reported honestly.
   directly, so a key present only in `.env` is not seen by a no-model
   health check.
 - **Integration & close-out states (kept separate):**
-  1. *Work merged to `M7`:* Batches 0–4 merged to `M7` (Batch 0 via PR
-     #129, Batch 2/Web UI via PR #130, Batches 3–4/provider platform via
-     PR #131, merge commit `dc90cb2`); Batch 5 (this verification and
-     report) lands via its own PR targeting `M7`.
-  2. *`M7` merged to `main`:* **Not yet merged** at the time of writing
-     (`compare/main...M7` reports `ahead_by: 9`); the integration PR from
-     `M7` to `main` opens after Batch 5 lands on `M7`.
-  3. *Milestone closed:* **Not yet closed**; milestone #8 closes only
-     after the integration PR merges and `compare/main...M7` reports
-     `ahead_by: 0`, with epic #31 closed at the same time.
+  1. *Work merged to `M7`:* all five batches merged to `M7` (Batch 0 via
+     PR #129, Web UI via PR #130, provider platform via PR #131 merge
+     commit `dc90cb2`, Batch 5 verification/report via PR #132 merge
+     commit `cf737a1`).
+  2. *`M7` merged to `main`:* merged via integration PR #133 (merge
+     commit `d751763`) on 2026-12-30; `compare/main...M7` reports
+     `ahead_by: 0`.
+  3. *Milestone closed:* milestone #8 `M7: Extensible Provider Platform
+     & Web UI` closed on 2026-12-30 with 0 open issues; epic #31 closed
+     completed via the integration PR.
 
 ## Planned Exit-Criteria Mapping
 
