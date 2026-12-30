@@ -5,7 +5,7 @@ base_url: https://api.groq.com/openai
 chat_path: /v1/chat/completions
 models_path: /v1/models
 auth_scheme: bearer
-status: draft
+status: validated
 quirks:
   include_usage_in_stream: when_requested
   supports_system_role: true
@@ -24,10 +24,12 @@ default_capabilities:
     provenance: assumed
   supports_streaming:
     value: true
-    provenance: assumed
+    provenance: measured
+    source: "Live validation T172, Groq openai/gpt-oss-20b, 3 chunks finish=stop, 2026-12-29"
   supports_tools:
-    value: false
-    provenance: assumed
+    value: true
+    provenance: measured
+    source: "Live validation T172, Groq openai/gpt-oss-20b, 1 tool call finish=tool_calls, 2026-12-29"
   supports_vision:
     value: false
     provenance: assumed

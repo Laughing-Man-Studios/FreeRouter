@@ -73,12 +73,18 @@ def test_packaged_catalog_contains_all_seven_templates() -> None:
     # Raw catalog entries do NOT become supported providers automatically.
     assert supported_providers() == frozenset({"google", "mistral"})
 
-    for name in ("groq", "cerebras", "sambanova", "openrouter", "zai"):
+    for name in ("cerebras", "sambanova", "openrouter", "zai"):
         tpl = catalog.get(name)
         assert tpl is not None
         assert tpl.protocol == "openai_compatible"
         assert tpl.status == "draft"
         assert tpl.compliance.pooling_policy == "unknown"
+
+    groq = catalog.get("groq")
+    assert groq is not None
+    assert groq.protocol == "openai_compatible"
+    assert groq.status == "validated"
+    assert groq.compliance.pooling_policy == "unknown"
 
     for name in ("google", "mistral"):
         tpl = catalog.get(name)
