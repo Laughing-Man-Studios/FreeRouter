@@ -376,6 +376,95 @@ with zero new credentials required.
 **Batch 5 stop condition:** all gates green, smoke check verified, scenario
 traceability complete, and integration state reported honestly.
 
+**Batch 5 outcome (recorded 2026-12-30):**
+
+- `make check` green (ruff, `ruff format --check`, `mypy --strict src/`,
+  1,146 tests, markdownlint); all seven CI jobs green on PR #131.
+- `make test-hermetic` green with all provider credentials unset:
+  1,146 passed. The suite needs no provider credential and contacts no
+  external provider (Scenario 13).
+- `make docker` green: image runs as `10001:10001`, healthcheck present,
+  runtime is Python 3.13, and the Dockerfile has no Node stage.
+- Container smoke check (image `free-router:local`, dummy Google credential
+  and admin token): `/health` returned `200`; `GET /admin` returned `200`
+  with a `Content-Security-Policy` of `default-src 'self'` and only local
+  `/admin/static/*` asset references; unauthenticated
+  `GET /admin/v1/providers` returned `401`; authenticated
+  `GET /admin/v1/providers` returned `200`; authenticated
+  `POST /admin/v1/routing/preview` with `requirements.input_tokens: 100`
+  returned `200` with `selected: google/gemini-3.5-flash-lite` and
+  `routing_enabled: true`; the container process ran as uid `10001`; and
+  `zoneinfo.ZoneInfo("America/Los_Angeles")` resolved inside the container
+  (UTC offset −08:00 for 2026-11-01 20:00 UTC, i.e. PST after fall-back).
+- Scenario 15 snapshot-stability manual probe: a synthetic `acme` template
+  in `ROUTER_TEMPLATES_DIR` was registered (snapshot base URL
+  `https://api.acme-original.test`), the catalog file was then edited to
+  `https://api.acme-edited.test`, and after a restart against the same
+  database the registered provider still resolved the original snapshot
+  base URL, still disabled, with `origin: template`.
+
+**Scenario traceability (T174):**
+
+| Scenario | Evidence |
+| :--- | :--- |
+| 1. Content-free shell | `test_ui_shell_is_content_free_and_has_security_headers`, `test_ui_routes_module_has_no_backend_imports`, `test_admin_catchall_shell_and_json_api_404`, `test_missing_token_rejected_on_every_admin_route`; Batch 5 container smoke (`/admin` 200, CSP `default-src 'self'`) |
+| 2. Browser bearer auth, `401` reset | `test_ui_required_controls_and_auth_reset_clear_operational_state`, `test_templates_and_js_security_and_no_external_urls` (`sessionStorage` used, `localStorage` absent), `test_invalid_or_non_bearer_auth_rejected_without_echo`, `test_unauthenticated_auth_failure_is_audited_content_free` |
+| 3. Key management without leaks | `test_provider_key_lifecycle_rotates_revision_and_never_leaks`, `test_model_validation_errors_do_not_echo_payload_secrets`, `test_rejected_mutations_are_single_content_free_audit_rows` |
+| 4. Optimistic concurrency in UI | `test_stale_revision_returns_409_across_all_mutation_classes`, `test_provider_key_mutations_reject_stale_revision`; UI `409` conflict banner with refresh action in `ui/static/app.js` |
+| 5. Preview parity | `test_routing_preview_read_only_and_exclusions`, `test_routing_preview_matches_dispatch_capacity_gates`, `test_routing_preview_respects_context_breaker_and_validates_nested_input`, `test_routing_preview_unconfigured_returns_422` |
+| 6. Decision Explorer | `test_decisions_list_detail_filters_and_legacy`, `test_request_id_validation_and_normalization`, `test_statistics_are_aggregate_only_and_never_expose_content` |
+| 7. Legacy decision rows | `test_decisions_list_detail_filters_and_legacy` (legacy rows, `legacy: true`, null fields), `test_decisions_tolerate_malformed_and_non_object_json` |
+| 8. Analytics windows | `test_stats_window_empty_and_populated`, `test_stats_all_7d_30d_windows_and_invalid_window` |
+| 9. Config-only onboarding | `test_template_catalog_registration_and_health_gate_lifecycle`, `test_openai_compat_unary_and_streaming_and_errors`, `test_openai_compat_vision_tool_history_and_quirks`, `test_openai_compat_malformed_responses_and_list_models`; registering a synthetic provider needs no new adapter class and no `core/routing.py` edit |
+| 10. Compliance invariants | `test_template_rejects_secrets_env_override_and_key_cap`, `test_conservative_pacing_floor_enforced_in_code`, `test_pacer_spaces_requests_per_provider_independently`, `test_an_unrecognised_provider_gets_the_conservative_cap`, `test_key_cap_rejects_third_google_alias_and_audits` |
+| 11. Wall-clock DST reset | `test_wall_clock_reset_and_persistence_across_boundary`, `test_fall_back_25h_day_prune_retains_live_bucket_entries`, `test_dst_spring_forward_23h_and_fall_back_25h_buckets`, `test_import_windows_discards_mismatched_reset_at`, `test_reconfigure_changes_identity_on_timezone_change`; Batch 5 container `tzdata` check |
+| 12. Health check and gate | `test_template_catalog_registration_and_health_gate_lifecycle`, `test_health_check_pass_invalidation_and_disabled_key` (pass invalidation on re-register and key create/rotate/disable/delete; disabled key fails `credentials_present`) |
+| 13. Templates ship disabled, hermetic CI | `test_packaged_catalog_contains_all_seven_templates`, `test_shipped_config_declares_no_secret`, `test_shipped_config_requires_only_managed_credentials`; `make test-hermetic` (1,146 passed, 2026-12-30) |
+| 14. Single container, no Node/CDNs | `test_dockerfile_has_no_node_stage`, `test_vendored_htmx_checksum_matches_vendor_md`, `test_templates_and_js_security_and_no_external_urls`; Batch 5 `make docker` + container smoke |
+| 15. Snapshot and lifecycle | `test_template_catalog_registration_and_health_gate_lifecycle` (starts disabled, no auto-created models/keys, `409 provider_enabled`, no provider delete endpoint → `405`, model override deletable), `test_restart_restores_managed_keys_configuration_and_audit`; Batch 5 manual catalog-edit/restart probe above |
+
+**Milestone Report (M7 — Extensible Provider Platform & Web UI):**
+
+- **Scope and non-goals:** delivered the content-free Web Management
+  Dashboard UI over the Admin API (keys, quotas, routing preview, decision
+  explorer, audit), the declarative provider-template catalog with
+  snapshot registration lifecycle, the generic `OpenAICompatibleAdapter`
+  with code-enforced conservative pacing, config-driven wall-clock quota
+  resets, and the staged health-check runner gating enablement of disabled
+  providers. Explicit non-goals preserved: no public SaaS billing UI, no
+  fine-tuning hosting, no provider delete endpoint, no secrets or key-cap
+  overrides in templates, and no code-driven quota plugin interface.
+  Strict `$0`, privacy-by-default, bounded `request_id`, and M0–M6
+  regression parity hold (full suite green, §5.1/§8 safeguards).
+- **Operational limitations:** health-check passes are process-local by
+  design (a restart clears them and a disabled provider must be re-checked
+  before re-enablement); provider state remains local SQLite with a
+  single-writer volume (carried from M6); candidate template capabilities
+  stay `assumed` and quotas `placeholder` until measured.
+- **Carried items:** OpenRouter and Z.ai remain `draft` templates pending
+  live free-tier validation and TOS review (T172 recorded Groq as
+  `validated`; Cerebras and SambaNova live attempts returned `402`/`401`
+  and remain `draft`). One low-severity residual from the PR #131 review
+  is carried as a follow-up candidate: when `model_id` is set, health-check
+  `key_alias` validation accepts aliases declared on other models of the
+  same provider (or any matching provider env var) while credential
+  resolution only searches the selected model's pool, so such a check
+  reports `credentials_missing` instead of `404 key_not_found`. A related
+  minor note: the no-model environment fallback reads `os.environ`
+  directly, so a key present only in `.env` is not seen by a no-model
+  health check.
+- **Integration & close-out states (kept separate):**
+  1. *Work merged to `M7`:* Batches 0–4 merged to `M7` (Batch 0 via PR
+     #129, Batch 2/Web UI via PR #130, Batches 3–4/provider platform via
+     PR #131, merge commit `dc90cb2`); Batch 5 (this verification and
+     report) lands via its own PR targeting `M7`.
+  2. *`M7` merged to `main`:* **Not yet merged** at the time of writing
+     (`compare/main...M7` reports `ahead_by: 9`); the integration PR from
+     `M7` to `main` opens after Batch 5 lands on `M7`.
+  3. *Milestone closed:* **Not yet closed**; milestone #8 closes only
+     after the integration PR merges and `compare/main...M7` reports
+     `ahead_by: 0`, with epic #31 closed at the same time.
+
 ## Planned Exit-Criteria Mapping
 
 | M7 exit criterion | Source | Planned tasks | Evidence to record |
