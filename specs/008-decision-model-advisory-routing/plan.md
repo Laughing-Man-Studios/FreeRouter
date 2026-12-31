@@ -54,13 +54,19 @@ the only opt-in switch, matching `routing` and `telemetry`; there is no separate
 enabled boolean and the shipped `config.yaml` does not contain the block.
 
 `AdvisoryConfig` is strict (`extra="forbid"`, frozen) and validation runs only when
-the block is present. It holds the provider/model id, `key_aliases` (default
-`["primary"]`), `mode` (`shadow` default, `active` explicit), the
-`selection_policy` (`cheapest_adequate` default, `quality_first` explicit
-opt-in), required non-placeholder quota dimensions, the versioned question set,
-`max_input_chars`, `max_system_chars`, cache TTL/entry bound, timeout,
-`max_weight_adjustment`, `near_tie_margin` (used only by `quality_first`),
-circuit-breaker values and `disabled_clients`.
+the block is present. It holds the provider/primary model id, an optional
+`fallback_model` (Google example: primary `gemini-decision-2`, fallback
+`gemini-decision-1`), `key_aliases` (default `["primary"]`), `mode` (`shadow`
+default, `active` explicit), the `selection_policy` (`cheapest_adequate` default,
+`quality_first` explicit opt-in), required non-placeholder quota dimensions for
+the primary (`quota`) and — required iff `fallback_model` is set —
+`fallback_quota` for the fallback, the versioned question set, `max_input_chars`,
+`max_system_chars`, cache TTL/entry bound, timeout, `max_weight_adjustment`,
+`near_tie_margin` (used only by `quality_first`), circuit-breaker values and
+`disabled_clients`. Setting exactly one of `fallback_model`/`fallback_quota`
+fails startup validation. The fallback requires no separate credential: it uses
+the same dedicated provider aliases/project as the primary, and is attempted
+only on primary quota exhaustion (spec § 3).
 
 Enabling the block also requires cost metadata: routing weights gain an optional
 `cost` weight and each `model = free` candidate gains a positive `routing.cost`
@@ -98,10 +104,13 @@ A new `free_router.advisory` package owns the advisory stage. It is separate fro
   sharing one input excerpt and returns per-question option probabilities,
   confidence and the provider-reported model id.
 - The initial `google` implementation speaks to the Gemini Decisions API for
-  `gemini-decision-1`. The provider contract, schema, pricing, rate limits and
-  free-tier metadata are **unverified roadmap background** until T136 retrieves
-  them from Google's own documentation and records the values and retrieval date.
-  No implementation task hardcodes a roadmap figure before that gate.
+  `gemini-decision-2` (primary) and `gemini-decision-1` (fallback, used only when
+  primary quota is exhausted). The provider contract, schema, pricing, rate
+  limits and free-tier metadata for **both** models are **unverified roadmap
+  background** until T136 retrieves them from Google's own documentation and
+  records the values and retrieval date — including whether limits are per-model
+  or shared per project, which decides whether fallback adds capacity or is
+  disabled. No implementation task hardcodes a roadmap figure before that gate.
 - The client validates the full response: every configured question answered
   exactly, option probabilities finite/non-negative/positive-normalizable,
   confidence in `[0, 1]`, and a usable reported model id. Invalid responses raise a
@@ -120,15 +129,23 @@ AdvisoryUtilityResource
   tier latch      process-local fail-closed disabled latch
 ```
 
-The utility resource's quota dimensions come only from `advisory.quota` and are
-required to be non-empty with `published` or `measured` provenance;
-`placeholder` is rejected. Additional aliases in the same project share one quota
-bucket and add no capacity. Quota usage is persisted through the existing generic
-quota-window mechanism under a reserved internal provider namespace
-(`("advisory", "<provider>:<model>")`) so it is restored across restarts without
-colliding with chat quota or requiring a new database schema. The chat tracker
-filters that reserved namespace out; the advisory tracker owns it. Cooldown and
-breaker state are process-local. No key material or prompt excerpt is persisted.
+The utility resource's quota dimensions come only from `advisory.quota` (primary)
+and `advisory.fallback_quota` (fallback) and are required to be non-empty with
+`published` or `measured` provenance; `placeholder` is rejected. Additional
+aliases in the same project share one quota bucket per model and add no capacity.
+Fallback selection happens inside the runtime's utility-resource gate: primary
+quota exhausted locally, or a typed quota/rate-limit error from the primary
+call, allows exactly one fallback attempt with the same excerpt/questions;
+timeouts, non-quota errors, invalid responses, auth failures and tier
+indications never fall back. Per T136's verified scope, dimensions shared
+between the two models are enforced on combined consumption so fallback never
+double-counts a shared project limit. Quota usage is persisted through the
+existing generic quota-window mechanism under a reserved internal provider
+namespace (`("advisory", "<provider>:<model>")`, one bucket per decision model)
+so it is restored across restarts without colliding with chat quota or requiring
+a new database schema. The chat tracker filters that reserved namespace out; the
+advisory tracker owns it. Cooldown and breaker state are process-local. No key
+material or prompt excerpt is persisted.
 
 A non-free-tier indication from response metadata latches the stage disabled for
 the process and future requests skip before any call. The deployment contract
@@ -304,11 +321,13 @@ binding.
 class AdvisoryConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     provider: str
-    model: str
+    model: str  # primary, e.g. "gemini-decision-2"
+    fallback_model: str | None = None  # e.g. "gemini-decision-1"; quota-only fallback
     key_aliases: list[str] = ["primary"]
     mode: Literal["shadow", "active"] = "shadow"
     selection_policy: Literal["cheapest_adequate", "quality_first"] = "cheapest_adequate"
-    quota: list[QuotaDimension]  # non-empty, published/measured only
+    quota: list[QuotaDimension]  # non-empty, published/measured only (primary)
+    fallback_quota: list[QuotaDimension] | None = None  # required iff fallback_model set
     question_set: QuestionSet
     max_input_chars: int = 2000
     max_system_chars: int = 400
@@ -341,9 +360,11 @@ class AdvisoryRuntime:
 ```
 
 `AdvisoryEvaluation` is a content-free typed result: status/skip reason, validated
-signals, cache-hit flag, latency and whether the fail-closed latch/breaker was
-affected. The client owns only the provider HTTP translation; the runtime owns all
-policy gates, cache, quota, cooldown, breaker, latch and signal validation mapping.
+signals, cache-hit flag, latency, `model_used`, `quota_fallback_used` and whether
+the fail-closed latch/breaker was affected. The client owns only the provider
+HTTP translation (including selecting the requested primary/fallback model id);
+the runtime owns all policy gates, cache, quota, the single quota-fallback
+attempt, cooldown, breaker, latch and signal validation mapping.
 
 ```python
 # core/routing.py (existing signatures preserved; new pure/async helpers)
@@ -371,9 +392,12 @@ No relational schema change, migration or new table is added.
 - **Advisory configuration** is startup file/environment configuration only. It is
   not added to `managed_configs`, the Admin API or runtime managed snapshots.
 - **Quota usage** reuses `quota_windows` under reserved `(provider, model_id)` keys
-  `("advisory", "<decision-provider>:<decision-model>")`, with the configured
-  dimensions and window entries. Chat quota rows and advisory rows are disjoint;
-  the existing restore/flush coordinator handles both independent trackers.
+  `("advisory", "<decision-provider>:<decision-model>")` — one bucket per decision
+  model in the configured chain — with each model's configured dimensions and
+  window entries. Dimensions T136 verifies as shared per project are enforced on
+  combined primary+fallback consumption. Chat quota rows and advisory rows are
+  disjoint; the existing restore/flush coordinator handles both independent
+  trackers.
 - **Cooldown, circuit-breaker, latch, signal cache** are process-local in memory.
   No prompt excerpt, raw provider response, signal cache row or key material is
   persisted. Restart resets cache/cooldown/breaker/latch; quota counters restore
@@ -385,11 +409,13 @@ No relational schema change, migration or new table is added.
 ## External Integrations
 
 The only external integration added is the provider's decision-model API, initially
-Google Gemini Decisions API for `gemini-decision-1` in preview. Before coding
-against it, T136 checks Google's own documentation for request/response shape,
-authentication, model identifier, per-project free-tier request/token/day limits,
-latency claims and data-use terms; it records the verified facts and retrieval date
-in `tasks.md`/operator guide. The client uses the existing HTTP client stack with
+Google Gemini Decisions API for `gemini-decision-2` (primary) and
+`gemini-decision-1` (quota fallback) in preview. Before coding against it, T136
+checks Google's own documentation for both models' request/response shape,
+authentication, model identifiers, per-model vs shared per-project free-tier
+request/token/day limits, latency claims and data-use terms; it records the
+verified facts and retrieval date in `tasks.md`/operator guide. The client uses
+the existing HTTP client stack with
 per-call timeout and no retry, and translates all provider failures into typed
 safe failures. No new external service, persistence dependency, secret manager or
 billing API is introduced.
@@ -401,10 +427,13 @@ billing API is introduced.
   cap, invalid ranges or missing dedicated credential variables raise
   `ConfigError`/validation failure during startup. Malformed advisory starts fail
   closed; an absent block validates nothing and starts unchanged.
-- **Runtime failures:** client timeout, transport/provider error, invalid or
-  incomplete response, quota exhaustion, cooling, open breaker or tier indication
-  skip only the advisory stage. The route proceeds with baseline M4/M5 scoring and
-  returns the normal response; no new HTTP error status or response field exists.
+- **Runtime failures:** client timeout, non-quota transport/provider error,
+  invalid or incomplete response, cooling, open breaker or tier indication skip
+  only the advisory stage with no fallback attempt. Primary quota exhaustion
+  (local gate or typed quota/rate-limit error) makes exactly one fallback-model
+  attempt for the same request; exhaustion of the whole chain then skips the
+  stage. The route proceeds with baseline M4/M5 scoring and returns the normal
+  response in all cases; no new HTTP error status or response field exists.
 - **Privacy:** provider response bodies, error text, prompts, excerpt text,
   credentials and raw payloads never enter logs, `advisory` records, errors or
   storage. Only typed safe skip reasons and bounded numbers/ids are emitted.
@@ -435,14 +464,19 @@ billing API is introduced.
   `routing.cost` on every `model = free` candidate, while `quality_first` ignores
   cost metadata and preserves baseline behavior when cost is absent.
 - Fake HTTP transport proves one call carrying all questions and one shared
-  excerpt; response parsing validates exact question coverage, probability
-  normalization, confidence bounds and model id; invalid/missing/out-of-range
-  responses become safe typed failures without provider text in them; timeout is
-  enforced and no automatic retry occurs.
+  excerpt per model attempt; response parsing validates exact question coverage,
+  probability normalization, confidence bounds and model id; invalid/missing/
+  out-of-range responses become safe typed failures without provider text in
+  them; timeout is enforced and no automatic retry occurs. Primary quota
+  exhaustion (gate or typed quota/rate-limit error) makes exactly one fallback
+  call with the same excerpt/questions, while timeout, non-quota errors, invalid
+  responses and tier indications make none.
 - Utility resource tests prove separate key pool/LRU/suspension, quota keyed to
-  project/model so two aliases share one bucket, preserved reserved-namespace rows
-  across restart, cooldown and breaker behavior, non-free-tier latch skips all
-  later calls, and no decision model appears in `/v1/models` or chat selection.
+  project/model so two aliases share one bucket per decision model, combined
+  accounting for provider-verified shared dimensions, preserved
+  reserved-namespace rows across restart, cooldown and breaker behavior,
+  non-free-tier latch skips all later calls (primary and fallback), and no
+  decision model appears in `/v1/models` or chat selection.
 - Sentinel credential material never appears in config dumps, logs, exceptions,
   serialized records or test assertions of emitted records.
 
@@ -487,11 +521,13 @@ billing API is introduced.
 - Explainability tests verify typed closed-schema `advisory` records and allowlisted
   log output for applied and skipped paths; a sentinel excerpt/secret/raw error
   text never appears. Skip reasons are safe and stable.
-- Runtime/failure tests cover timeout, provider error, invalid response, quota
-  exhaustion, cooldown, breaker open and tier latch; all leave response/status and
-  chat quota/cooldown/fallback unchanged. Unary and streaming paths route once
-  before stream start with the same decision; admin snapshot publication does not
-  reset advisory cache/quota/breaker/latch.
+- Runtime/failure tests cover timeout, non-quota provider error, invalid
+  response, primary quota exhaustion with exactly one fallback attempt, whole-chain
+  quota exhaustion, cooldown, breaker open and tier latch (which never falls
+  back); all non-fallback paths leave response/status and chat
+  quota/cooldown/fallback unchanged. Unary and streaming paths route once before
+  stream start with the same decision; admin snapshot publication does not reset
+  advisory cache/quota/breaker/latch.
 
 ### Batch 4 — shadow evaluation, docs and verification (T149–T152)
 
@@ -520,6 +556,12 @@ billing API is introduced.
   not Google documentation; coding against guessed schema/limits could spend quota
   or be wrong. Mitigation: T136 verification gate before client/quota defaults,
   explicit recorded source/date and no hardcoded unverified figures.
+- **Fallback may add no capacity.** If Gemini Decision 2 and Decision 1 share a
+  per-project free-tier limit, primary exhaustion also exhausts the fallback.
+  Mitigation: T136 verifies per-model vs shared scope first; shared dimensions
+  are enforced on combined consumption, fallback is disabled for unverifiable
+  scope, and `model_used`/`quota_fallback_used` logging shows whether fallback
+  ever helps in shadow evidence.
 - **Third-party prompt exposure.** Enabling the stage sends a minimized excerpt
   even if chat routes elsewhere, and free-tier content may improve the provider's
   products. Mitigation: off by default, structural extraction exclusions, cap,
@@ -574,7 +616,9 @@ billing API is introduced.
   defaults to `shadow`; active influence is an explicit operator promotion.
 - The decision model is a provider-agnostic client and isolated utility resource,
   not a chat adapter, `/v1/models` entry, eligibility input or chat responder
-  (ADR-0017).
+  (ADR-0017). Google example chain: `gemini-decision-2` primary with
+  `gemini-decision-1` as quota-exhaustion-only fallback (one attempt, same
+  dedicated credentials/project; never for other errors, never paid) (ADR-0017).
 - Signals enter only after deterministic eligibility filtering, adjust only the
   configured weights (including relative quota/token cost when the policy uses
   it) within a configured bound, preserve M4/M5 scoring mechanics and
@@ -590,7 +634,8 @@ billing API is introduced.
   routing; ADR-0013's rejection of live shadow chat-policy experiments is
   preserved because this is an opt-in utility-resource call only (ADR-0016).
 - Dedicated credentials are environment-only by derived name, quota is accounted
-  per project, quotas require verified provenance, non-free tier latches disabled,
+  per project and per decision model (combined for provider-verified shared
+  limits), quotas require verified provenance, non-free tier latches disabled,
   and no paid fallback exists (ADR-0017).
 - Inputs are minimized structurally before any call, capped/skipped, cached by
   hash with TTL and no raw excerpt stored, and disablable per trusted client id;

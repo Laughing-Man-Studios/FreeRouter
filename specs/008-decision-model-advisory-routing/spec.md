@@ -31,7 +31,8 @@ stage operates within verified free-tier limits with no paid fallback.
 M8 specifies and implements an advisory stage consisting of:
 
 - a provider-agnostic decision-model client separate from chat provider adapters,
-  initially backed by Google's Gemini Decision 1 (`gemini-decision-1`) preview;
+  initially backed by Google's Gemini Decision 2 (`gemini-decision-2`) with
+  Gemini Decision 1 (`gemini-decision-1`) as the quota-exhaustion fallback;
 - an isolated utility resource with its own dedicated credential slots, quota
   accounting, cooldown and circuit breaker, never registered as a chat model;
 - a versioned question set defined in configuration, evaluated in one call over
@@ -83,7 +84,9 @@ requests never invoke it.
 
 The decision-model client is a provider-agnostic interface `DecisionModelClient`
 with typed request and response records. The initial `google` implementation
-speaks to the Gemini Decisions API for `gemini-decision-1`. The client interface
+speaks to the Gemini Decisions API, using `gemini-decision-2` as the primary
+model and `gemini-decision-1` only as the quota-exhaustion fallback described in
+§ 3. The client interface
 and records are separate from chat provider adapters: the decision model is not
 a `ProviderAdapter`, is not added to the adapter registry, cannot be selected by
 `resolve_target` or `select_model`, never appears in `/v1/models`, and cannot
@@ -94,9 +97,13 @@ The decision model is registered as an **isolated utility resource** with:
 - its own dedicated credential slots and least-recently-used credential
   selection, with per-credential suspension for authentication failures;
 - its own quota counters and reservation/reconciliation cycle, enforced per
-  **project** (not per credential alias), using a reserved internal namespace so
-  it cannot share, consume or be mistaken for chat-model quota;
+  **project** (not per credential alias) and tracked per decision model, using a
+  reserved internal namespace so it cannot share, consume or be mistaken for
+  chat-model quota;
 - its own cooldown state and a simple circuit breaker;
+- an ordered model chain: primary model first, then the single configured
+  fallback model **only** when the primary is quota-exhausted (§ 3). The fallback
+  is not a retry and is never used for other failure kinds;
 - no automatic per-request retry of a failed decision-model call. An internal
   key failure may suspend that credential so a later request uses another
   configured alias; the current request skips the stage and routes with baseline
@@ -122,7 +129,8 @@ The design schema is:
 ```text
 advisory:
   provider: "google"                         # registered decision provider
-  model: "gemini-decision-1"                 # provider-native decision model id
+  model: "gemini-decision-2"                 # primary decision model id
+  fallback_model: "gemini-decision-1"        # used only if primary quota is exhausted
   key_aliases: ["primary"]                   # dedicated slots, default ["primary"]
   mode: "shadow"                             # shadow | active, default shadow
   selection_policy: "cheapest_adequate"      # default; quality_first is opt-in
@@ -132,6 +140,17 @@ advisory:
       window_seconds: <verified window>
       reset: "fixed" | "rolling"
       provenance: "published" | "measured"   # placeholder is rejected
+    - resource: "tokens"
+      limit: <verified free-tier value>
+      window_seconds: <verified window>
+      reset: "fixed" | "rolling"
+      provenance: "published" | "measured"
+  fallback_quota:                            # required iff fallback_model is set
+    - resource: "requests"
+      limit: <verified free-tier value>
+      window_seconds: <verified window>
+      reset: "fixed" | "rolling"
+      provenance: "published" | "measured"
     - resource: "tokens"
       limit: <verified free-tier value>
       window_seconds: <verified window>
@@ -182,9 +201,35 @@ Strict $0 is enforced as follows:
   guides). Implementation must verify them against Google's own pricing, rate-limit
   and Decisions API documentation before using any numbers, and record the
   verified values and retrieval date in the implementation evidence.
-- All decision-model quota accounting is keyed on the utility resource and its
-  dedicated project bucket, not on a credential alias. Additional advisory keys
-  in the same project provide credential redundancy only and add no capacity.
+- All decision-model quota accounting is keyed on the utility resource, its
+  dedicated project bucket and the requested decision model, not on a credential
+  alias. Additional advisory keys in the same project provide credential
+  redundancy only and add no capacity. `advisory.quota` governs the primary
+  model and `advisory.fallback_quota` (required, non-empty, verified provenance)
+  governs the fallback model; setting `fallback_quota` without `fallback_model`
+  (or vice versa) fails startup validation. T136 must verify whether the
+  provider's limits are per-model or shared per project: if a dimension is
+  shared across both models, the resource accounts combined primary+fallback
+  consumption against that single shared limit and the fallback creates **no**
+  extra capacity for it (it still helps only where capacity is genuinely
+  separate, such as a per-model limit the primary has exhausted). If this
+  cannot be established from Google documentation, fallback stays disabled and
+  the gap is recorded rather than assumed.
+- **Quota-exhaustion fallback.** The primary model is tried first. The fallback
+  model is attempted at most once for the same request, and only when (a) the
+  local quota gate reports the primary model's quota exhausted before the call,
+  or (b) the primary call fails with a typed quota/rate-limit error. Timeouts,
+  transport/provider errors, invalid responses, authentication failures and
+  non-free-tier indications do **not** trigger fallback; they skip to baseline
+  exactly as before (a non-free-tier indication also latches the whole stage
+  off, including the fallback). If the fallback model is also quota-exhausted,
+  the stage skips with `quota_exhausted` and routes with baseline scoring. The
+  fallback is an ordered model chain within the same provider/project and the
+  same dedicated credentials; it never falls back to a chat key, a chat model or
+  a paid tier. The `advisory` record (§ 10) logs `model_used`, whether fallback
+  was used (`quota_fallback_used`), and the safe trigger reason; cache keys
+  include the ordered model chain and hits report the model that produced the
+  cached signals.
 - If a provider response/metadata ever indicates a non-free or paid/billing tier,
   or the free-tier state cannot be confirmed as expected once the API contract is
   verified, the stage fails closed: the runtime latches the advisory stage
@@ -193,9 +238,10 @@ Strict $0 is enforced as follows:
   is no paid fallback. After restart, the dedicated no-billing project remains
   the primary $0 guarantee; the first response is checked again and continues to
   fail closed while the indication persists.
-- Quota exhaustion, active cooldown or an open circuit breaker skips the stage
-  before any outbound call. Timeouts, provider errors, invalid responses and
-  tier failures never fail the user's request.
+- Quota exhaustion of every model in the chain, active cooldown or an open
+  circuit breaker skips the stage before any (further) outbound call. Timeouts,
+  provider errors, invalid responses and tier failures never fail the user's
+  request.
 
 ### 4. Versioned question set and single-call contract
 
@@ -422,7 +468,12 @@ and closed-schema (`extra="forbid"`) and includes:
   `score_adjustments` containing declared relative cost prior, baseline score,
   adjusted score and delta;
 - `baseline_selected`, `hypothetical_selected` and the actual `selected`;
-- `latency_ms`, `cache_hit` and the `selection_policy` in force.
+- `latency_ms`, `cache_hit` and the `selection_policy` in force;
+- model-chain outcome: `model_used` (the decision model that produced the
+  signals, or the model attempted when skipped for quota), `quota_fallback_used`
+  (true only when the fallback model produced the signals after primary quota
+  exhaustion), and the safe fallback trigger (`primary_quota_exhausted` local
+  gate or primary quota/rate-limit provider error) when applicable.
 
 The routing log includes this record through the explicit logging allowlist. It
 never includes the input excerpt, prompts' raw user text, credentials, provider
@@ -437,10 +488,12 @@ stage and route with baseline scoring when:
 
 - the deployment disabled it, the client is disabled, there are fewer than two
   eligible candidates, no user text can be extracted, or input exceeds the cap;
-- decision-model quota is exhausted, the resource is cooling down, or the circuit
-  breaker is open;
-- the decision-model call times out, returns an error, returns an invalid or
-  inconsistent response, or lacks usable credentials;
+- every model in the configured chain is quota-exhausted (primary exhaustion
+  alone first tries the fallback model once, § 3), the resource is cooling down,
+  or the circuit breaker is open;
+- the decision-model call times out, returns a non-quota error, returns an
+  invalid or inconsistent response, or lacks usable credentials (none of these
+  trigger the quota fallback);
 - a non-free-tier indication trips the fail-closed latch.
 
 The circuit breaker is simple: a configurable or documented consecutive-failure
@@ -558,14 +611,19 @@ performed against recorded shadow evidence before promotion:
    never in `config.yaml` or logs, never shared with chat providers, and never
    silently fall back to another credential.
 10. Decision-model quota, cooldown, key pool and circuit breaker are isolated
-    from chat models; quota is accounted per project so extra aliases add no
-    capacity.
-11. The stage is strict $0: verified free-tier quota dimensions are required,
-    dedicated no-billing project usage is documented, a non-free-tier indication
-    latches the stage disabled, and there is no paid fallback.
-12. A timeout, error, invalid response, quota exhaustion, cooldown, open breaker
-    or tier failure skips the stage and leaves the user request to be routed with
-    baseline scoring; no decision-model failure fails the request.
+    from chat models; quota is accounted per project and per decision model so
+    extra aliases add no capacity, and quota tracked by the utility resource is
+    keyed separately for the primary and fallback models (combined where the
+    provider's limit is shared per project).
+11. The stage is strict $0: verified free-tier quota dimensions are required
+    for every model in the configured chain, dedicated no-billing project usage
+    is documented, a non-free-tier indication latches the stage disabled, and
+    there is no paid fallback.
+12. Primary quota exhaustion (local gate or typed quota/rate-limit provider
+    error) attempts the fallback model at most once for the same request; other
+    failures and exhaustion of the whole chain skip the stage and leave the user
+    request to be routed with baseline scoring; no decision-model failure fails
+    the request.
 13. Shadow mode computes and logs hypothetical signals/choices without changing
     actual weights, scores, ranking or selection; active influence only after the
     promotion criteria are recorded as met.
@@ -621,10 +679,13 @@ performed against recorded shadow evidence before promotion:
     does not satisfy it; multiple advisory aliases share one project quota bucket
     and add no capacity; a non-free-tier indication disables the stage and skips
     all later calls without failing requests.
-11. **Failure isolation.** Timeout, provider error, invalid probabilities,
-    quota exhaustion, cooldown and open breaker each skip the stage, return the
-    normal chat response, and route identically to baseline
-    (M4/M5 behavior), with no change to chat quota.
+11. **Failure isolation and quota fallback.** Timeout, non-quota provider error
+    and invalid probabilities each skip the stage without triggering fallback,
+    return the normal chat response, and route identically to baseline
+    (M4/M5 behavior), with no change to chat quota. Primary quota exhaustion
+    (local gate or typed quota/rate-limit error) attempts the fallback model at
+    most once and logs `quota_fallback_used` with `model_used`; exhaustion of
+    the whole chain, cooldown and open breaker skip the stage the same way.
 12. **Single candidate and explicit model.** With only one eligible candidate or
     an explicit model request, the decision-model client is not called even when
     enabled.
@@ -734,10 +795,18 @@ behavior with no paid fallback.
 - **Promotion criteria.** Criteria in § 12 are defined before implementation and
   combine coverage, operational/$0 health and outcome non-regression/improvement
   with a minimum disagreement sample; promotion is explicit, never automatic.
-- **Unverified provider facts.** The Gemini Decision 1 latency, pricing,
-  rate-limit and API-schema facts in the roadmap background are unverified.
-  Implementation task T136 must verify them against Google's own documentation
-  before code relies on them; no unverified figure is a requirement of this spec.
+- **Decision model chain.** The primary is Gemini Decision 2
+  (`gemini-decision-2`); Gemini Decision 1 (`gemini-decision-1`) is attempted only
+  when the primary model's quota is exhausted (§ 3). Fallback never triggers on
+  timeouts, non-quota provider errors, invalid responses, auth failures or
+  non-free-tier indications, and never becomes a paid/chat fallback.
+- **Unverified provider facts.** The Gemini Decision 2 and Decision 1 latency,
+  pricing, rate-limit and API-schema facts in the roadmap background are
+  unverified, including whether free-tier limits are per-model or shared per
+  project. Implementation task T136 must verify them against Google's own
+  documentation before code relies on them; no unverified figure is a requirement
+  of this spec, and an unverifiable shared-quota scope disables the fallback
+  rather than assuming extra capacity.
 - **Optional rubric scoring.** Not implemented in M8; remains an off-by-default,
   quota-guarded, privacy-reviewed follow-up.
 

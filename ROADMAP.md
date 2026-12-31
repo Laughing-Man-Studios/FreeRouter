@@ -595,7 +595,7 @@ M7  Extensible Provider Platform
  |  streamlined provider onboarding + expanded provider/model ecosystem
  v
 M8  Decision-Model Advisory Routing
- |  optional decision-model signals (Gemini Decision 1) feeding the scoring step
+ |  optional decision-model signals (Gemini Decision 2, falling back to Gemini Decision 1 on quota exhaustion) feeding the scoring step
 ```
 
 The schedule is intentionally loose. A reasonable working expectation is roughly **three times** the duration suggested by a typical weekend/1–2-week/1-month progression. That translates to a roughly three-month development horizon for the sequence, but milestones should be allowed to move based on actual complexity and available personal development time.
@@ -1031,8 +1031,9 @@ The precise level of automation depends on what each provider exposes reliably.
 ### Milestone 8: Objective
 
 Add an optional, advisory stage to the `model = free` routing decision in which a
-fast decision model, initially Google's Gemini Decision 1 (`gemini-decision-1`),
+fast decision model, initially Google's Gemini Decision 2 (`gemini-decision-2`),
 answers a small fixed set of questions about the request (task type, difficulty,
+with Gemini Decision 1 (`gemini-decision-1`) as fallback used only when Decision 2 quota is exhausted),
 need for deep reasoning). Those answers adjust how already-eligible candidates are
 scored so the default policy selects the **cheapest eligible model expected to
 adequately complete the request** — for example, Muse Ember over Gemini Neon for a
@@ -1047,7 +1048,10 @@ behave exactly as it did at the end of Milestone 4.
 A decision model scores predefined options in a single forward pass and returns
 probabilities and confidence values instead of generated text, with no output
 tokens. Gemini Decision 1 was released on 2026-11-11 alongside the Gemini Decisions
-API, which is in preview.
+API, which is in preview. M8 uses Gemini Decision 2 as the primary model and
+Gemini Decision 1 only as fallback when Decision 2 quota is exhausted; whether
+their free-tier limits are separate per model or shared per project must be
+verified before implementation (a shared limit creates no extra capacity).
 
 The following figures come from launch coverage and third-party guides, not from
 Google's own reference pages. **Verify them against Google's pricing and rate-limit
@@ -1095,15 +1099,19 @@ pages before implementation:**
   configurable. Models carry an operator-declared relative quota/token cost prior
   (not a dollar price) used by the default `cheapest_adequate` selection policy;
   `quality_first` is an explicit opt-in policy.
-- **Graceful degradation.** A timeout, error, cooldown or exhausted decision quota
-  skips the stage and routes with plain Milestone 4 scoring. A decision-model
-  failure never fails the user's request. A simple circuit breaker stops repeated
-  calls while it is unhealthy.
+- **Graceful degradation.** A timeout, non-quota error, cooldown or exhausted
+  decision quota skips the stage and routes with plain Milestone 4 scoring. A
+  decision-model failure never fails the user's request. A simple circuit breaker
+  stops repeated calls while it is unhealthy. Primary (Gemini Decision 2) quota
+  exhaustion — local gate or typed quota/rate-limit error — attempts the
+  fallback model (Gemini Decision 1) at most once for that request; other failures
+  do not trigger fallback.
 - **Strict $0 enforcement.** Use a dedicated Google project with no billing account
   attached. If usage ever indicates a non-free tier, fail closed by disabling the
   advisory stage. There is no paid fallback. Decision-model quota is tracked per
-  project, so additional keys in the same project are not counted as additional
-  capacity.
+  project and per decision model (`quota` for the primary, `fallback_quota` for
+  the fallback), so additional keys in the same project are not counted as
+  additional capacity and a shared provider limit is never double-counted.
 - **Privacy controls.** The advisory stage is opt-in per deployment and off by
   default, because it sends prompt excerpts to a third party even when the request
   is then routed to a different provider. It can be disabled per client, and the
@@ -1111,7 +1119,8 @@ pages before implementation:**
 - **Explainable decisions.** Routing logs record the questions asked, the returned
   probabilities/confidence, whether the signals were applied, the resulting
   adequacy/cost score adjustments, baseline versus hypothetical selection, the
-  latency, and the skip reason when the stage did not run.
+  decision model used and whether quota fallback was used, the latency, and the
+  skip reason when the stage did not run.
 - **Shadow mode.** The stage can run in observe-only mode: signals and the
   hypothetical choice are logged, but routing is unchanged.
 
