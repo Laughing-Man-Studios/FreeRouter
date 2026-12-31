@@ -214,7 +214,7 @@ async def chat_completions(
     if target.selection == "auto":
         assert routing_decision is not None
         decision_dict = {
-            "weights": routing_decision.weights.model_dump(),
+            "weights": routing_decision.weights.model_dump(exclude_none=True),
             "candidates": [c.model_dump() for c in routing_decision.candidates],
             "selected": routing_decision.selected,
         }
@@ -228,7 +228,7 @@ async def chat_completions(
                 "selected": routing_decision.selected,
                 "score": routing_decision.score,
                 "contributions": routing_decision.contributions,
-                "weights": routing_decision.weights.model_dump(),
+                "weights": routing_decision.weights.model_dump(exclude_none=True),
                 "estimates": routing_decision.estimates.model_dump(),
                 "candidates": [c.model_dump() for c in routing_decision.candidates],
                 "excluded": [e.model_dump() for e in routing_decision.excluded],

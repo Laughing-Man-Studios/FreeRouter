@@ -28,6 +28,7 @@ from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncEngine
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from free_router.advisory import AdvisoryUtilityResource, GoogleDecisionClient
 from free_router.api.admin_auth import require_admin_auth
 from free_router.api.admin_routes import admin_router
 from free_router.api.health import health_router
@@ -87,7 +88,11 @@ from free_router.quota.persistence import (
     PersistenceCoordinator,
     RestoreReport,
 )
-from free_router.quota.tracker import QuotaTracker
+from free_router.quota.tracker import (
+    ADVISORY_QUOTA_NAMESPACE,
+    QuotaTracker,
+    is_advisory_quota_row,
+)
 from free_router.storage import QuotaRepository
 from free_router.storage.protocol import StorageBackend
 from free_router.storage.sqlite import SqliteStorageBackend
@@ -219,6 +224,20 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # reservation cycle entirely.
     app.state.http_client = httpx.AsyncClient(timeout=http_client_timeout(app.state.config))
 
+    app.state.advisory_resource = None
+    advisory_cfg = app.state.base_config.advisory
+    if advisory_cfg is not None:
+        advisory_credentials = await _startup_step(
+            "config_invalid",
+            lambda: _resolve_advisory_credentials(app.state.base_config),
+        )
+        app.state.advisory_resource = AdvisoryUtilityResource(
+            config=advisory_cfg,
+            credentials=advisory_credentials,
+            client=GoogleDecisionClient(http_client=app.state.http_client),
+            fallback_enabled=False,
+        )
+
     # Telemetry recorder: opt-in via config.telemetry presence (M5, spec §10).
     # Built before the dispatcher so the recorder is a constructor dependency
     # rather than a private attribute mutated after construction. When the block
@@ -291,7 +310,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # has, which is the overshoot CONSTITUTION 8.3 exists to prevent. Nothing
     # below this line can run in parallel with a served request, because the
     # listener does not start until the lifespan yields.
-    restore_report = await _restore_quota_state(quota_store, app.state.dispatcher)
+    restore_report = await _restore_quota_state(
+        quota_store,
+        app.state.dispatcher,
+        advisory_resource=app.state.advisory_resource,
+    )
     # The counts go in the message rather than in ``extra``: CONSTITUTION 9.1's
     # operational allowlist is closed and deliberately so, and a restore summary
     # is a startup line rather than request telemetry. Degradation is the part
@@ -309,7 +332,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # just refused it.
     app.state.persistence = PersistenceCoordinator(
         quota_store,
-        snapshot=lambda: _quota_snapshot(app.state.dispatcher),
+        snapshot=lambda: _quota_snapshot(
+            app.state.dispatcher,
+            advisory_resource=app.state.advisory_resource,
+        ),
         flush_interval=app.state.config.quota_flush_interval_seconds,
     )
     app.state.persistence.start()
@@ -352,6 +378,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 async def _load_config(*, resolve_keys: bool = True) -> Config:
     """Load configuration. Exists to give every startup step one signature."""
     return load_config(resolve_keys=resolve_keys)
+
+
+async def _resolve_advisory_credentials(config: Config) -> dict[str, SecretStr]:
+    """Resolve dedicated advisory credentials at startup (fail closed if missing)."""
+    return config.resolve_advisory_key_material()
 
 
 async def _load_key_ring() -> KeyRing:
@@ -504,7 +535,12 @@ def _build_dispatcher(
     )
 
 
-async def _restore_quota_state(store: QuotaRepository, dispatcher: Dispatcher) -> RestoreReport:
+async def _restore_quota_state(
+    store: QuotaRepository,
+    dispatcher: Dispatcher,
+    *,
+    advisory_resource: AdvisoryUtilityResource | None = None,
+) -> RestoreReport:
     """Restore every component's durable state before the listener serves.
 
     Each table is loaded and handed to the component that owns it; the store
@@ -515,6 +551,8 @@ async def _restore_quota_state(store: QuotaRepository, dispatcher: Dispatcher) -
     Args:
         store: The durable store.
         dispatcher: The object graph whose components own the restored state.
+        advisory_resource: Optional isolated advisory utility resource owning
+            the reserved ``"advisory"`` quota namespace.
 
     Returns:
         What was actually recovered, so startup can report it rather than
@@ -523,11 +561,21 @@ async def _restore_quota_state(store: QuotaRepository, dispatcher: Dispatcher) -
     report = RestoreReport()
 
     try:
-        rows = await store.load_windows()
-        dispatcher.quota.import_windows(rows)
-        report.windows = len(rows)
+        all_rows = await store.load_windows()
+        advisory_rows = [
+            row for row in all_rows if isinstance(row, Mapping) and is_advisory_quota_row(row)
+        ]
+        rows = [
+            row for row in all_rows if not (isinstance(row, Mapping) and is_advisory_quota_row(row))
+        ]
+        dispatcher.quota.import_windows(rows, exclude_providers=(ADVISORY_QUOTA_NAMESPACE,))
+        restored_rows = list(rows)
+        if advisory_resource is not None and advisory_rows:
+            advisory_resource.import_windows(advisory_rows)
+            restored_rows.extend(advisory_rows)
+        report.windows = len(restored_rows)
         report.window_entries = sum(
-            len(row.get("entries", ())) for row in rows if isinstance(row, dict)
+            len(row.get("entries", ())) for row in restored_rows if isinstance(row, dict)
         )
     except Exception as exc:
         report.degraded.append(f"windows:{type(exc).__name__}")
@@ -564,13 +612,18 @@ async def _restore_quota_state(store: QuotaRepository, dispatcher: Dispatcher) -
 
 def _quota_snapshot(
     dispatcher: Dispatcher,
+    *,
+    advisory_resource: AdvisoryUtilityResource | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """The batched state written on each flush: counters and LRU ordinals.
 
     Read at flush time rather than captured when the loop started, so the write
     reflects the state as it is now.
     """
-    return dispatcher.quota.export_windows(), dispatcher.key_manager.export_key_state()
+    windows = dispatcher.quota.export_windows()
+    if advisory_resource is not None:
+        windows.extend(advisory_resource.export_windows())
+    return windows, dispatcher.key_manager.export_key_state()
 
 
 async def _init_database() -> AsyncEngine:

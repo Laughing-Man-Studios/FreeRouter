@@ -39,7 +39,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from decimal import ROUND_CEILING, Decimal
 from typing import Any
@@ -51,9 +51,20 @@ from free_router.quota.estimation import (
 )
 
 __all__ = [
+    "ADVISORY_QUOTA_NAMESPACE",
     "QuotaTracker",
     "Reservation",
+    "is_advisory_quota_row",
 ]
+
+ADVISORY_QUOTA_NAMESPACE = "advisory"
+"""Reserved ``quota_windows.provider`` namespace for the isolated advisory resource."""
+
+
+def is_advisory_quota_row(row: Mapping[str, Any]) -> bool:
+    """True when a persisted ``quota_windows`` row belongs to the advisory namespace."""
+    return row.get("provider") == ADVISORY_QUOTA_NAMESPACE
+
 
 # Rough characters-per-token for English text. Deliberately a constant rather
 # than a tokenizer dependency: adding a tokenizer would pull a model-specific
@@ -501,6 +512,18 @@ class QuotaTracker:
                         entry.actual = float(actual_tokens)
             del self._pending[reservation.identifier]
 
+    async def cancel(self, reservation: Reservation) -> None:
+        """Release a reservation that was never dispatched."""
+        async with self._lock:
+            entries = self._pending.pop(reservation.identifier, None)
+            if entries is None:
+                return
+            for window, entry in entries:
+                try:
+                    window.entries.remove(entry)
+                except ValueError:
+                    pass
+
     def _is_plausible(self, reservation: Reservation, actual_tokens: int) -> bool:
         """True when a provider-reported figure looks like a per-request count.
 
@@ -606,7 +629,12 @@ class QuotaTracker:
                 )
         return rows
 
-    def import_windows(self, rows: Sequence[Mapping[str, Any]]) -> int:
+    def import_windows(
+        self,
+        rows: Sequence[Mapping[str, Any]],
+        *,
+        exclude_providers: Collection[str] = (),
+    ) -> int:
         """Restore window state from persisted rows.
 
         The *dimension* is taken from configuration, never from the row: the
@@ -620,10 +648,13 @@ class QuotaTracker:
 
         Args:
             rows: Rows as produced by :meth:`export_windows`.
+            exclude_providers: Optional provider namespaces to ignore (for example
+                ``(ADVISORY_QUOTA_NAMESPACE,)`` when restoring the chat tracker).
 
         Returns:
             The number of reservations restored.
         """
+        excluded = set(exclude_providers)
         now = self._clock()
         offset = self._wall_clock() - now
         by_key = {
@@ -634,6 +665,7 @@ class QuotaTracker:
                 float(row.get("window_seconds", 0.0)),
             ): row
             for row in rows
+            if row.get("provider") not in excluded
         }
 
         restored = 0

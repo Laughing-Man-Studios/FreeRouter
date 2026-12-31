@@ -128,6 +128,26 @@ Resource`
   satisfy it, over-cap aliases and malformed aliases fail, and sentinel material
   is absent from dumps/logs/errors.
 - **T136:** **Verify the provider contract before writing provider-specific code.**
+  *Recorded 2026-12-31 against Google's official Gemini API documentation at the canonical URLs below:*
+
+  | Field | Recorded Value | Retrieval Date, Canonical URL & Notes |
+  | :--- | :--- | :--- |
+  | Endpoint | `POST https://generativelanguage.googleapis.com/v1beta/decisions` | `2026-12-31` — <https://ai.google.dev/api/decisions> |
+  | Auth | `x-goog-api-key: <api_key>` header | `2026-12-31` — <https://ai.google.dev/api/decisions> |
+  | Models | `gemini-decision-2` (primary), `gemini-decision-1` (fallback) | `2026-12-31` — <https://ai.google.dev/gemini-api/docs/decisions>, <https://ai.google.dev/gemini-api/docs/models/gemini-decision-2>, <https://ai.google.dev/gemini-api/docs/models/gemini-decision-1> |
+  | Request schema | `{"model": str, "input": str \| list, "questions": {id: {"type": "choice"\|"noul"\|"score", "instructions": str, "criteria": {opt: desc}}}}` | `2026-12-31` — <https://ai.google.dev/api/decisions>, <https://ai.google.dev/gemini-api/docs/decisions>. Bounds: **1–1,000 questions** per call; **2–255 options** per `choice` question; option keys up to **128 characters** with no leading/trailing whitespace, control characters, or non-ASCII spaces |
+  | Response schema | `{"answers": {id: {"type": "choice", "choice": str, "probabilities": {opt: float}, "confidence": float}}, "usage": {"total_input_tokens": int, ...}}` | `2026-12-31` — <https://ai.google.dev/api/decisions>. `ChoiceAnswer` requires `type` and `choice`; `confidence` equals `p_max` (winning choice probability). **Known contract deviation:** `CreateDecisionResponse` omits a top-level `model` field; client falls back to `request.model` when absent and validates `model` if present |
+  | Pricing | `$0.10 / 1M` input tokens, `$0.00` output tokens; Free Tier `$0` | `2026-12-31` — <https://ai.google.dev/gemini-api/docs/pricing>: *"Each request bills shared input tokens once... generates zero output tokens"* |
+  | Free-tier limits | `200 RPM`, `50,000 TPM`, `10,000 RPD` | `2026-12-31` — <https://ai.google.dev/gemini-api/docs/rate-limits>. Matches roadmap background figures |
+  | Latency vs. roadmap | **Unverified** against official Decisions guide, API reference, or model page (roadmap background figure: `150–250 ms`) | `2026-12-31` — Removed prior unverified `120–170 ms` claim; no latency figure is hardcoded |
+  | Preview / availability | Served on `v1beta`; preview schemas and quotas remain subject to change; thresholds require recalibration between Decision 1 and Decision 2 | `2026-12-31` — <https://ai.google.dev/gemini-api/docs/decisions> |
+  | Timeout & error behavior | HTTP `429` (`RESOURCE_EXHAUSTED`, optional `Retry-After` / `google.rpc.RetryInfo`) for quota exhaustion; HTTP `400` for invalid requests / safety-filter rejections; `401`/`403` for auth; `5xx` for server faults | `2026-12-31` — <https://ai.google.dev/api/decisions>. Only typed HTTP `429` triggers quota fallback; `400` (including schema/safety refusals), timeouts, `401`/`403`, and `5xx` never fall back |
+  | Quota scope | Enforced **per project** (not per API key). Per-model vs. shared-across-Decision-2/1 bucket separation is **not definitively confirmed** | `2026-12-31` — <https://ai.google.dev/gemini-api/docs/rate-limits>: *"Rate limits are applied per project, not per API key."* **Fail-closed:** `AdvisoryUtilityResource` defaults `fallback_enabled=False` and supports explicit `shared_dimensions` combined accounting |
+  | Data-use terms | Free-tier content may be used by Google to improve its products | `2026-12-31` — <https://ai.google.dev/gemini-api/docs/terms> (recorded for T142 operator/privacy guide) |
+  | Non-free-tier indicator | **Not present** in `CreateDecisionResponse` | `2026-12-31` — <https://ai.google.dev/api/decisions>. Dedicated no-billing Google project is the primary `$0` guarantee; runtime latch triggers on `DecisionNonFreeTierError` or `tier_hint="non_free"` as best-effort defense in depth |
+
+  *Accepted gaps (operator decision, option A, 2026-12-31):* quota scope for the fallback cannot be established from Google's documentation, so fallback stays disabled by default (fail-closed, per the gate below); the roadmap latency figure remains unverified and is not used as a default; and because Google's official `CreateDecisionResponse` schema omits a top-level `model` field, T137's literal "provider-reported model id" requirement is met by recording `request.model` when `model` is absent and validating it strictly whenever present.
+
   Retrieve Google's own Gemini Decisions API documentation for both
   `gemini-decision-2` (primary) and `gemini-decision-1` (quota fallback) in
   preview and record in implementation evidence (in this file and the operator
@@ -153,8 +173,10 @@ Resource`
   with the same input/questions; timeouts, non-quota errors, invalid responses,
   auth failures and tier indications make no fallback attempt. Validate response:
   every configured question present with finite non-negative probabilities that
-  normalize to a positive total, confidence in `[0, 1]`, and a usable
-  provider-reported model id; map missing/malformed/out-of-range/inconsistent
+  normalize to a positive total, confidence in `[0, 1]`, and a usable model
+  id (provider-reported where the wire schema provides one; for Google, the
+  requested model when `model` is absent, per the accepted T136 deviation);
+  map missing/malformed/out-of-range/inconsistent
   responses to `invalid_response` without including provider bodies. Tests use a
   fake HTTP transport only (no live call/credential) and cover request shape,
   full response parsing, invalid responses, timeout, no-retry behavior, and
