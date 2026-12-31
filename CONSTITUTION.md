@@ -26,13 +26,13 @@ The system is built for a single trusted operator. Network access must remain re
 
 Architecture and abstractions must strictly reflect the current roadmap milestone. Developers and AI agents must not build speculative features, premature abstractions, or multi-node distributed primitives (such as Redis queues, hosted databases, or microservice meshes) until explicitly mandated by milestone progression.
 
-### 2.4 Answer Quality over Traffic Distribution
+### 2.4 Cheapest Adequate Model over Traffic Distribution
 
-Model selection must optimize for the probability of producing the highest-quality, most correct completion that satisfies the request's structural requirements. Artificially balancing or spreading load across providers or models is explicitly an anti-pattern.
+When selecting the "best" model, the router means the **cheapest model that will adequately complete the request**. Model selection must optimize for the lowest relative free-tier quota/token cost among eligible models capable of satisfying the request's structural requirements and expected to complete it adequately. A stronger or higher-quality model is preferred only when the request requires it to complete adequately; for example, a simple task should go to Muse Ember rather than Gemini Neon when Muse Ember is adequate and significantly cheaper against the configured token limits. Artificially balancing or spreading load across providers or models is explicitly an anti-pattern.
 
-### 2.5 Quality over Latency
+### 2.5 Adequacy and Cost over Latency
 
-While operational overhead should remain low (targeting <500 ms for simple routing decisions), correctness and intelligence take precedence over raw speed. The architecture shall not sacrifice higher answer quality or capability compliance merely to minimize routing latency.
+While operational overhead should remain low (targeting <500 ms for simple routing decisions), capability compliance, adequate completion and quota-cost efficiency take precedence over raw speed. The architecture shall not sacrifice capability compliance, adequacy or quota conservation merely to minimize routing latency.
 
 ---
 
@@ -157,7 +157,7 @@ Incoming Request
 3. Model Selection Strategy (Explicit or Router-Controlled)
        │
        ▼
-4. Candidate Ranking / Quality Scoring (Among remaining eligible options)
+4. Candidate Ranking / Adequacy & Cost Scoring (Among remaining eligible options)
 ```
 
 **Strict Refusal over Silent Degradation:**
@@ -176,9 +176,9 @@ When a client explicitly requests a specific model identifier (e.g., `google/gem
 When a client requests a virtual/router-controlled model name (e.g., `model = "free"`):
 
 - The router evaluates all configured models using hard capability filters and quota availability.
-- The candidate with the highest expected answer quality score is selected.
-- The router must maintain traffic sticky to the top-ranked eligible model until quota exhaustion or capability mismatch forces a fallback to the next-best model.
-- **Quality Scoring Evolution:** Initial model quality scoring must rely on static, manually curated weights configured by the operator. Dynamic, observation-based quality scoring (tracking historical success/failure rates) is deferred to later milestones.
+- The candidate expected to adequately complete the request at the lowest relative free-tier quota/token cost is selected. "Best" means cheapest adequate, not highest quality obtainable.
+- The router must maintain traffic sticky to the selected cheapest-adequate model until quota exhaustion, a request-demand change, or capability mismatch forces a fallback to the next-cheapest adequate model.
+- **Adequacy and Cost Scoring Evolution:** Initial model adequacy and cost scoring must rely on static, manually curated priors/weights configured by the operator. Dynamic, observation-based quality scoring (tracking historical success/failure rates) is deferred to later milestones.
 
 ---
 

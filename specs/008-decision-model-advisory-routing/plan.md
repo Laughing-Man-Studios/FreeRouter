@@ -34,7 +34,7 @@ deterministic eligibility + baseline score capture   (pure, existing rules)
               6. typed signal validation and cache fill
                     │
                     ▼
-        bounded weight adjustment + quota-conservation policy (pure)
+        bounded weight adjustment + selection policy (pure, cost-aware)
                     │
                     ├── shadow: keep baseline ranking; record hypothetical
                     └── active: rank with adjusted weights; record actual
@@ -56,10 +56,21 @@ enabled boolean and the shipped `config.yaml` does not contain the block.
 `AdvisoryConfig` is strict (`extra="forbid"`, frozen) and validation runs only when
 the block is present. It holds the provider/model id, `key_aliases` (default
 `["primary"]`), `mode` (`shadow` default, `active` explicit), the
-quota-conservation policy, required non-placeholder quota dimensions, the versioned
-question set, `max_input_chars`, `max_system_chars`, cache TTL/entry bound,
-timeout, `max_weight_adjustment`, `near_tie_margin`, circuit-breaker values and
-`disabled_clients`.
+`selection_policy` (`cheapest_adequate` default, `quality_first` explicit
+opt-in), required non-placeholder quota dimensions, the versioned question set,
+`max_input_chars`, `max_system_chars`, cache TTL/entry bound, timeout,
+`max_weight_adjustment`, `near_tie_margin` (used only by `quality_first`),
+circuit-breaker values and `disabled_clients`.
+
+Enabling the block also requires cost metadata: routing weights gain an optional
+`cost` weight and each `model = free` candidate gains a positive `routing.cost`
+prior representing relative free-tier quota/token consumption (lower is cheaper;
+never a dollar price). For `cheapest_adequate`, a positive `weights.cost` and a
+declared cost for every candidate eligible for `model = free` are required and
+validated at startup; invalid or missing cost metadata fails closed. The shipped
+`config.yaml` has no advisory block, so existing M4/M5/M6 configurations and
+scores are unchanged. `quality_first` ignores the cost weight (treats it as
+zero).
 
 Advisory credentials are resolved from environment-style variables derived from
 provider and alias:
@@ -178,22 +189,31 @@ performs the same stages, awaiting the advisory runtime only between stages 1 an
 2. It captures candidate identities and observations before the await so concurrent
 telemetry updates cannot make the two score passes disagree.
 
-For `v1`, signals derive bounded bias terms for the three existing dimensions
-(`quality`, `tool_support`, `latency`) using confidence-weighted probabilities as
-specified in `spec.md` § 7. A signal never adds a weight dimension, changes the
-M5 reliability multiplier or observed-latency substitution, alters the score
-formula, or touches eligibility/exclusions. `max_weight_adjustment` is restricted
-to `[0, 0.5]`; adjusted weights stay positive where base weights are positive,
-normalize by their total, and final scores clamp to `[0, 1]`. A zero adjustment
-factor reproduces baseline scores exactly.
+For `v1`, signals derive bounded bias terms for the configured dimensions
+(`quality`, `tool_support`, `latency`, and the relative quota/token `cost`
+dimension when the selected policy uses it) using confidence-weighted
+probabilities as specified in `spec.md` § 7. The cost component is
+`1 / (1 + routing.cost)` so a lower cost prior yields a higher component; it is
+applied only under `cheapest_adequate`. A signal never changes the M5
+reliability multiplier or observed-latency substitution, alters the score
+formula outside the bounded weight adjustment, or touches eligibility/exclusions.
+`max_weight_adjustment` is restricted to `[0, 0.5]`; adjusted weights stay
+positive where base weights are positive, normalize by their total, and final
+scores clamp to `[0, 1]`. A zero adjustment factor reproduces baseline scores
+exactly.
 
-The quota-conservation policy is explicit on the config:
+The selection policy is explicit on the config:
 
-- default `best_model_always`: only candidates whose baseline score is within
-  `near_tie_margin` of the top baseline score may be reordered by adjusted score;
-  no candidate outside that band can win (preserves §3.9);
-- opt-in `best_model_when_it_matters`: adjusted scores rank across all eligible
-  candidates, with no candidate added/removed.
+- default `cheapest_adequate`: signals adjust `quality` and `cost` weights in
+  opposite directions (`quality_bias = effort_bias`, `cost_bias = -effort_bias`)
+  across all eligible candidates, so simple requests favor the cheapest model
+  expected to complete adequately while demanding requests restore quality
+  emphasis. No candidate is added/removed and hard constraints/declared
+  suitability still govern eligibility;
+- opt-in `quality_first`: the cost weight is ignored (treated as zero) and only
+  candidates whose baseline score is within `near_tie_margin` of the top
+  baseline score may be reordered by adjusted score; no candidate outside that
+  band can win. This preserves the earlier compatibility behavior.
 
 Tie-breaking remains configuration order and no sticky/adaptive state is added.
 The mapping is tied to the question-set version: a scoring-map change needs a
@@ -237,12 +257,13 @@ operator config change, never automatic.
 
 Magnitude calibration is an explicit offline step before promotion (spec § 12.1).
 The recorded shadow records are replayed across the pre-declared
-`max_weight_adjustment` grid and, under `best_model_always`, candidate
-`near_tie_margin` values, evaluating policies and workload classes separately.
-The operator chooses the smallest magnitude meeting the outcome and guardrails,
-or records that no value qualifies and stays in `shadow`. Calibration makes no
-decision-model call and spends no additional quota; no runtime auto-tuning or
-learned magnitude is added.
+`max_weight_adjustment` grid and, under `quality_first`, candidate
+`near_tie_margin` values, evaluating selection policies and workload classes
+separately against relative quota/token consumption and adequacy/outcome
+guardrails. The operator chooses the smallest magnitude meeting the outcome and
+guardrails, or records that no value qualifies and stays in `shadow`. Calibration
+makes no decision-model call and spends no additional quota; no runtime
+auto-tuning or learned magnitude is added.
 
 A new operator/privacy guide (`docs/M8_ADVISORY_ROUTING_AND_PRIVACY.md`) documents
 opt-in behavior, dedicated Google project/key setup, exact derived env names,
@@ -256,7 +277,7 @@ variables without making them required for the default deployment.
 
 | Component | Change |
 | :--- | :--- |
-| `src/free_router/core/config.py` | Add strict `AdvisoryConfig`, question-set and quota-conservation policy models; derived advisory credential resolver; validate only when present; reuse alias/cap rules. |
+| `src/free_router/core/config.py` | Add optional `cost` routing weight and model `routing.cost` prior; add strict `AdvisoryConfig`, question-set and `selection_policy` models; derived advisory credential resolver; validate only when present; reuse alias/cap rules. |
 | `src/free_router/advisory/` | **New package:** typed `DecisionModelClient` protocol/records/errors; initial Google Decisions client; input extractor; hash/TTL cache; utility resource; signal-to-weight mapping; async runtime orchestration. |
 | `src/free_router/core/routing.py` | Factor deterministic selection into pure eligibility/capture, score adjustment and finalization helpers; optional `advisory` record; preserve sync APIs and baseline/default behavior. |
 | `src/free_router/api/routes.py` | Capture `X-Router-Client-Id`; await optional advisory evaluation once after deterministic eligibility; apply selected policy before unary/stream branch; no change to explicit resolution or dispatch payload. |
@@ -286,9 +307,7 @@ class AdvisoryConfig(BaseModel):
     model: str
     key_aliases: list[str] = ["primary"]
     mode: Literal["shadow", "active"] = "shadow"
-    quota_conservation_policy: Literal["best_model_always", "best_model_when_it_matters"] = (
-        "best_model_always"
-    )
+    selection_policy: Literal["cheapest_adequate", "quality_first"] = "cheapest_adequate"
     quota: list[QuotaDimension]  # non-empty, published/measured only
     question_set: QuestionSet
     max_input_chars: int = 2000
@@ -401,8 +420,9 @@ billing API is introduced.
 
 - Specification/plan/tasks/ADR cross-check against issue #122 and ROADMAP M8.
 - Confirm all open design questions have recorded answers, non-goals are explicit,
-  default policy preserves §3.9, shadow mode reconciles with ADR-0013, and the
-  provider contract verification gate is T136 before implementation.
+  default `cheapest_adequate` policy implements the amended §3.9/CONSTITUTION
+  §2.4 definition, shadow mode reconciles with ADR-0013, and the provider contract
+  verification gate is T136 before implementation.
 - Confirm no production code, credentials or routing changes are part of Batch 0.
 
 ### Batch 1 — client, credentials and utility resource (T134–T138)
@@ -410,7 +430,10 @@ billing API is introduced.
 - Config validation: absent block leaves existing configs/tests untouched; present
   block rejects unknown keys, bad aliases, over-cap aliases, empty/placeholder
   quotas, malformed/duplicate question sets and invalid ranges; startup requires
-  every dedicated env credential and never resolves a chat key as a fallback.
+  every dedicated env credential and never resolves a chat key as a fallback;
+  `cheapest_adequate` requires a positive `weights.cost` and positive
+  `routing.cost` on every `model = free` candidate, while `quality_first` ignores
+  cost metadata and preserves baseline behavior when cost is absent.
 - Fake HTTP transport proves one call carrying all questions and one shared
   excerpt; response parsing validates exact question coverage, probability
   normalization, confidence bounds and model id; invalid/missing/out-of-range
@@ -448,13 +471,17 @@ billing API is introduced.
 - Eligibility boundary tests: capability/context/quota/cooldown/provider-disabled
   exclusions are unchanged with active signals; no signal can admit an excluded
   model or alter exclusion order/detail.
-- Scoring tests verify the `v1` mapping from spec § 7, confidence weighting,
-  maximum weight adjustment, normalized weights, score clamping, preserved M5
-  reliability/observed latency, config-order tie-breaking and exact baseline when
-  `max_weight_adjustment == 0`.
-- Policy tests prove default `best_model_always` only reorders within
-  `near_tie_margin`, never outside; opt-in `best_model_when_it_matters` can
-  reorder all eligible candidates; neither is automatic.
+- Scoring tests verify the `v1` mapping from spec § 7, cost component
+  normalization (`1 / (1 + routing.cost)`), opposite quality/cost bias for
+  difficulty, confidence weighting, maximum weight adjustment, normalized
+  weights, score clamping, preserved M5 reliability/observed latency,
+  config-order tie-breaking and exact baseline when `max_weight_adjustment == 0`.
+- Policy tests prove default `cheapest_adequate` selects the cheapest adequate
+  candidate across all eligible candidates (for example cheaper token-limit
+  candidate over stronger one for simple requests) while restoring quality
+  emphasis for demanding requests; opt-in `quality_first` ignores cost and only
+  reorders within `near_tie_margin`, never outside; neither is automatic and
+  neither admits/removes a candidate.
 - Shadow tests prove hypothetical signals/adjustments/winner are recorded while
   actual weights/scores/ranking/selection stay baseline; no sticky state is added.
 - Explainability tests verify typed closed-schema `advisory` records and allowlisted
@@ -472,9 +499,11 @@ billing API is introduced.
   against coverage, health/$0, outcome and privacy criteria in spec § 12; do not
   enable active mode unless all criteria are met and recorded.
 - Perform and record the spec § 12.1 calibration replay over the pre-declared
-  `max_weight_adjustment`/`near_tie_margin` grid with workload segmentation,
-  separate validation sample where available, smallest qualifying value selection
-  and no additional provider calls, or record why no value qualifies.
+  `max_weight_adjustment` grid (and `near_tie_margin` under `quality_first`) with
+  selection-policy/workload segmentation, separate validation sample where
+  available, relative quota/token consumption and adequacy/outcome guardrails,
+  smallest qualifying value selection and no additional provider calls, or record
+  why no value qualifies.
 - Verify `.env.example`, compose pass-through, shipped `config.yaml` absence and
   operator/privacy guide. Confirm optional advisory credentials do not break the
   credential-free default deployment.
@@ -502,8 +531,9 @@ billing API is introduced.
   cooldown, and shadow/active mode separation. Measure before promotion.
 - **Influence can be wrong or gameable.** A classifier can misjudge task difficulty
   and reorder a correct baseline ranking; output probabilities are not truth.
-  Mitigation: bounded adjustment, confidence weighting, default near-tie-only
-  policy, no eligibility effect, versioned mapping, full explainability, explicit
+  Mitigation: bounded adjustment, confidence weighting, explicit `selection_policy`
+  with deterministic hard constraints and opt-in `quality_first` near-tie mode,
+  no eligibility effect, versioned mapping, full explainability, explicit
   operator promotion criteria and offline magnitude calibration within the
   configured bound.
 - **Calibration can overfit a small sample.** Choosing a magnitude from the same
@@ -514,9 +544,12 @@ billing API is introduced.
   separately, a validation period/sample is used where available, the smallest
   qualifying magnitude is chosen, and no optimality claim is made when evidence
   is insufficient.
-- **Default policy limits benefit.** `best_model_always` mostly logs signals except
-  near-ties, so quota conservation under option 1 is limited. That is deliberate to
-  preserve §3.9; option 2 is explicit opt-in and needs its own outcome evidence.
+- **Cost prior is operator-declared and static.** Relative quota/token cost comes
+  from operator-configured `routing.cost` priors, not live pricing or recorded
+  token usage; inaccurate priors can select a costlier-than-intended model. The
+  bounded policy, shadow evidence and calibration compare observed consumption
+  before promotion. `quality_first` retains the narrower near-tie behavior and
+  needs its own outcome evidence if selected.
 - **Trusted-plane client id is spoofable.** Without client authentication, a caller
   can set `X-Router-Client-Id`; per-client disable is a policy convenience, not an
   adversarial isolation boundary. Documented as such; client auth remains out of
@@ -543,14 +576,16 @@ billing API is introduced.
   not a chat adapter, `/v1/models` entry, eligibility input or chat responder
   (ADR-0017).
 - Signals enter only after deterministic eligibility filtering, adjust only the
-  existing three weights within a configured bound, preserve M4/M5 scoring
-  mechanics and tie-breaking, and can never change eligibility (ADR-0016).
-- The default `quota_conservation_policy` is `best_model_always` within a near-tie
-  margin, preserving §3.9; `best_model_when_it_matters` is opt-in (ADR-0016).
-- `max_weight_adjustment` and `near_tie_margin` are calibrated offline from
-  recorded shadow evidence before promotion, choosing the smallest qualifying
-  value; no automatic tuning, learned magnitude or live search is added
-  (ADR-0016, spec § 12.1).
+  configured weights (including relative quota/token cost when the policy uses
+  it) within a configured bound, preserve M4/M5 scoring mechanics and
+  tie-breaking, and can never change hard eligibility (ADR-0016).
+- The default `selection_policy` is `cheapest_adequate` (cheapest model
+  expected to adequately complete the request; ROADMAP §3.9 and CONSTITUTION
+  §2.4 amended 2026-12-30); `quality_first` is explicit opt-in (ADR-0016).
+- `max_weight_adjustment`, `selection_policy` and (under `quality_first`)
+  `near_tie_margin` are calibrated offline from recorded shadow evidence before
+  promotion, choosing the smallest qualifying value; no automatic tuning, learned
+  magnitude or live search is added (ADR-0016, spec § 12.1).
 - Shadow mode computes and logs hypothetical results without changing actual
   routing; ADR-0013's rejection of live shadow chat-policy experiments is
   preserved because this is an opt-in utility-resource call only (ADR-0016).

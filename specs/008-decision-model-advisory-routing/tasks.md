@@ -47,11 +47,11 @@ Boxes are checked when the design PR is merged, not when the drafts are written.
 - [ ] **T131: Author the M8 specification, implementation plan, task breakdown and
   ADRs.** Record the opt-in advisory stage, dedicated decision-model client and
   utility resource, versioned question set, minimized input/cache/disable privacy
-  controls, bounded scoring and quota-conservation policy, shadow mode,
+  controls, bounded cost-aware scoring and selection policy, shadow mode,
   explainability, failure isolation, strict $0 enforcement and promotion criteria.
   ADR-0016 records advisory decision signals, bounded scoring and the default
-  policy; ADR-0017 records the isolated utility resource, dedicated credentials,
-  privacy and fail-closed $0 controls.
+  `cheapest_adequate` policy; ADR-0017 records the isolated utility resource,
+  dedicated credentials, privacy and fail-closed $0 controls.
 - [ ] **T132: Resolve the open M8 design questions with recorded decisions.**
   Reconcile M8 shadow mode with ADR-0013's rejection of live shadow chat-policy
   experiments; define per-client disable on a trusted-plane header without client
@@ -73,9 +73,12 @@ Boxes are checked when the design PR is merged, not when the drafts are written.
 2. All material open design questions are answered in the spec, plan or ADRs with
    no silent assumptions; unverified provider facts are explicitly gated by T136.
 3. Confirmed defaults: stage absent = M4/M5/M6 parity; mode default `shadow`;
-   quota-conservation policy default `best_model_always`; option 2 explicit opt-in;
-   `max_weight_adjustment` bounded to `[0, 0.5]`; no paid fallback or automatic
-   promotion; exploratory rubric scoring out of scope.
+   `selection_policy` default `cheapest_adequate` (cheapest model that will
+   adequately complete the request; amended ROADMAP §3.9 / CONSTITUTION §2.4);
+   `quality_first` explicit opt-in; `max_weight_adjustment` bounded to
+   `[0, 0.5]`; relative quota/token cost via `routing.cost`/`weights.cost` under
+   `cheapest_adequate`; no paid fallback or automatic promotion; exploratory
+   rubric scoring out of scope.
 4. ADR-0016, ADR-0017 and `specs/008-decision-model-advisory-routing/` are present
    and markdown-lint clean.
 5. No routing code is changed in Batch 0.
@@ -92,15 +95,21 @@ Resource`
 - **T134:** Add optional `advisory` configuration models in
   `core/config.py` (strict, frozen, `extra="forbid"`) with presence-based opt-in:
   provider, model id, `key_aliases` default `["primary"]`, mode default `shadow`,
-  quota-conservation policy default `best_model_always`, required non-empty quota
-  dimensions, versioned question set, `max_input_chars`, `max_system_chars`,
-  cache TTL/entries, timeout, `max_weight_adjustment`, `near_tie_margin`,
-  breaker settings and `disabled_clients`. Validate aliases with the existing
-  identifier rules and provider key cap (Google max 2), unique question ids/options,
-  bounded prompt/option lengths, ranges and all required fields. Absent block
-  validates and constructs nothing; present invalid block fails startup closed.
-  Validate question-set v1 canonical ids/options (`task_type`, `difficulty`,
-  `deep_reasoning_needed`) and the deterministic mapping version.
+  `selection_policy` default `cheapest_adequate` (`quality_first` explicit
+  opt-in), required non-empty quota dimensions, versioned question set,
+  `max_input_chars`, `max_system_chars`, cache TTL/entries, timeout,
+  `max_weight_adjustment`, `near_tie_margin`, breaker settings and
+  `disabled_clients`. Add optional `weights.cost` and model `routing.cost`
+  (positive relative free-tier quota/token cost prior, lower = cheaper, not a
+  dollar price); under `cheapest_adequate` require positive `weights.cost` and
+  declared cost on every `model = free` candidate, while `quality_first` ignores
+  cost and absent advisory leaves baseline scoring/config unchanged. Validate
+  aliases with the existing identifier rules and provider key cap (Google max 2),
+  unique question ids/options, bounded prompt/option lengths, ranges and all
+  required fields. Absent block validates and constructs nothing; present invalid
+  block fails startup closed. Validate question-set v1 canonical ids/options
+  (`task_type`, `difficulty`, `deep_reasoning_needed`) and the deterministic
+  mapping version.
 - **T135:** Add dedicated advisory credential resolution. Derive names as
   `ROUTER_ADVISORY_<PROVIDER>_KEY_<ALIAS>` (for example
   `ROUTER_ADVISORY_GOOGLE_KEY_PRIMARY`), never configurable, never sourced from
@@ -235,25 +244,34 @@ Explainable Decisions`
   isolation and unary/streaming parity.
 - **T144:** Implement the versioned `v1` signal-to-weight mapping and bounded
   scoring from spec § 7: normalize question probabilities, apply per-question
-  confidence, compute difficulty/deep-reasoning/task biases, apply
-  `max_weight_adjustment` in `[0, 0.5]` to only `quality`, `tool_support`,
-  `latency`, keep zero base weights zero, normalize effective weights and preserve
-  the existing M4 base formula, M5 reliability multiplier/observed-latency
-  substitution, score clamp `[0, 1]` and deterministic configuration-order
-  tie-break. Never add/remove/alter eligible candidates or exclusions. Test mapping
-  values, confidence neutralization, adjustment bounds, zero adjustment equals
+  confidence, compute difficulty/deep-reasoning/task biases, compute
+  `effort_bias`, `quality_bias = effort_bias`, `cost_bias = -effort_bias`, apply
+  `max_weight_adjustment` in `[0, 0.5]` to `quality`, `cost` (when the selected
+  policy uses it), `tool_support` and `latency`, keep zero base weights zero,
+  normalize effective weights and preserve the existing M4 base formula, M5
+  reliability multiplier/observed-latency substitution, score clamp `[0, 1]` and
+  deterministic configuration-order tie-break. Normalize the declared
+  `routing.cost` prior to a cost component `1 / (1 + routing.cost)` (lower cost
+  prior yields higher component). Never add/remove/alter eligible candidates or
+  exclusions. Test mapping values, confidence neutralization, adjustment bounds,
+  cost-component ordering (cheaper prior preferred), zero adjustment equals
   baseline, score bounds, M5 interplay and unknown/future extra questions having
   no effect in v1.
-- **T145:** Implement the explicit `quota_conservation_policy` flag. Default
-  `best_model_always` preserves §3.9: only candidates within `near_tie_margin`
-  (default `0.02`; `0` = exact ties) of the top baseline score form the near-tie
-  band and signals may select the highest adjusted score within it; candidates
-  outside cannot win, and signals still inform logs. Opt-in
-  `best_model_when_it_matters` allows adjusted-score reordering across all eligible
-  candidates with the same bounded adjustment. No candidate is ever admitted or
+- **T145:** Implement the explicit `selection_policy` flag. Default
+  `cheapest_adequate` implements the amended ROADMAP §3.9 / CONSTITUTION §2.4
+  definition: cost-aware bounded scoring across all eligible candidates lets
+  simple requests select the cheapest model expected to complete adequately
+  (e.g. cheaper token-limit candidate over a stronger one) while demanding
+  requests restore quality emphasis, with no candidate admitted/removed. Opt-in
+  `quality_first` ignores the cost weight (treats it as zero) and preserves the
+  earlier near-tie behavior: only candidates within `near_tie_margin` (default
+  `0.02`; `0` = exact ties) of the top baseline score form the near-tie band and
+  signals may select the highest adjusted score within it; candidates outside
+  cannot win, and signals still inform logs. No candidate is ever admitted or
   removed under either policy; deterministic tie-break and no sticky/history state
-  are preserved. Test defaults, near-tie boundary, `0` margin, opt-in broad
-  reordering, and explicit operator opt-in only.
+  are preserved. Test default selection of cheaper adequate candidates across
+  difficulty levels, opt-in near-tie boundary and `0` margin, explicit opt-in
+  only, and no silent default change.
 - **T146:** Implement `mode: shadow` semantics: run the same admission checks,
   extraction, cache, utility-resource gates and decision-model call as active,
   compute hypothetical adjusted weights/scores/winner, and record them while
@@ -312,11 +330,12 @@ Milestone Verification`
   hypothetical vs baseline selections/outcomes against M5 estimates and observed
   success/tool validity/retries/latency/quota conservation. Perform the spec
   § 12.1 calibration replay offline over the pre-declared `max_weight_adjustment`
-  values (`0`, `0.1`, `0.2`, `0.3`, `0.4`, `0.5`) and, under
-  `best_model_always`, candidate `near_tie_margin` values including `0`, `0.02`
-  and at least one wider value; evaluate each policy and workload class separately,
-  use a separate validation period/sample where available, and record candidate
-  values, per-workload results, limitations and the smallest qualifying setting.
+  values (`0`, `0.1`, `0.2`, `0.3`, `0.4`, `0.5`) and, under `quality_first`,
+  candidate `near_tie_margin` values including `0`, `0.02` and at least one wider
+  value; evaluate each selection policy and workload class separately against
+  relative quota/token consumption and adequacy/outcome guardrails, use a separate
+  validation period/sample where available, and record candidate values,
+  per-workload results, limitations and the smallest qualifying setting.
   Use real workload logs/estimates when available; if any minimum sample or M5
   estimate floor is not met, record the gap and do not claim the criterion is met.
   Calibration must make no extra decision-model calls. Never use live calls in
@@ -325,14 +344,16 @@ Milestone Verification`
   silently switch to `active`) unless the recorded T149 evidence meets every
   promotion criterion; if met, document the operator config change and basis, if
   not, state the reason and retained disabled/shadow state. Record the selected
-  calibrated `max_weight_adjustment`, `near_tie_margin` and policy only when
-  supported by the T149 evidence; if no value qualifies, retain the default and
-  record that no calibrated promotion is claimed. Confirm no automatic promotion
-  exists and no `quota_conservation_policy` default changes from
-  `best_model_always`. Update privacy/operator docs with the evaluation outcome
-  and any carried caveats (preview contract changes, unverified/verified facts,
-  optional rubric follow-on remains out of scope). Do not amend ROADMAP §3.9 or
-  Constitution to claim compliance.
+  calibrated `max_weight_adjustment`, `selection_policy` and (under
+  `quality_first`) `near_tie_margin` only when supported by the T149 evidence; if
+  no value qualifies, retain the default and record that no calibrated promotion
+  is claimed. Confirm no automatic promotion exists and no `selection_policy`
+  default changes from `cheapest_adequate` silently. Update privacy/operator docs
+  with the evaluation outcome and any carried caveats (preview contract changes,
+  unverified/verified facts, optional rubric follow-on remains out of scope). Do
+  not further amend ROADMAP §3.9 or the Constitution merely to claim
+  implementation compliance; the 2026-12-30 policy definition is the governing
+  contract.
 - **T151:** Finish deployment/operator configuration documentation and checks:
   keep the shipped `config.yaml` with no `advisory` block; document the optional
   `advisory` example (with placeholders/verified T136 quota values as appropriate,
@@ -346,8 +367,9 @@ Milestone Verification`
 - **T152:** Verify every acceptance scenario and invariant, run the project gates
   with no provider credentials, and write the milestone report. Map spec Scenarios
   1–16 to concrete tests/evidence; verify exact baseline parity, eligibility
-  boundary, bounded scoring/M5 preservation, default vs opt-in policy, shadow no-
-  op, minimization/exclusions/caps, cache/tool-loop/TTL/no raw storage, per-client
+  boundary, bounded cost-aware scoring/M5 preservation, default
+  `cheapest_adequate` vs opt-in `quality_first` policy, shadow no-op,
+  minimization/exclusions/caps, cache/tool-loop/TTL/no raw storage, per-client
   disable, dedicated credentials/project-scoped quota/tier latch, failure
   isolation, single-candidate/explicit no-call, content-free explainability,
   shadow evaluation/promotion, question-set versioning and offline weight
@@ -370,7 +392,7 @@ states without claiming a state that has not happened.
 | Enabled stage uses signals only among eligible candidates, decisions explainable from structured logs | spec §§ 7, 10; ADR-0016 | T143–T147 | eligibility/parity tests, bounded scoring tests, typed log record tests |
 | Disabled/unavailable stage matches M4 (and M5 when telemetry enabled) | spec §§ 1, 9, 11; ADR-0016/0017 | T143, T146, T148 | disabled parity, skip/failure isolation, shadow no-op tests |
 | Shadow-mode evaluation and calibration against criteria defined at milestone start | spec §§ 12, 12.1; ADR-0016 | T149–T150 | recorded coverage, health/$0, outcome deltas, calibration grid/results and explicit promotion/calibration decision |
-| Verified free-tier operation, no paid fallback, documented quota-conservation choice | spec §§ 3, 8; ADR-0016/0017 | T136, T138, T145, T149 | verified source facts/date, quota/latch tests, default `best_model_always` evidence |
+| Verified free-tier operation, no paid fallback, documented selection-policy choice | spec §§ 3, 8; ADR-0016/0017 | T136, T138, T145, T149 | verified source facts/date, quota/latch tests, default `cheapest_adequate` and opt-in `quality_first` evidence |
 | Inputs minimized/bounded/cached; opt-in off by default, per-client disable, privacy docs | spec §§ 1, 5–6; ADR-0017 | T134–T135, T139–T142, T151 | extractor/cache/disable tests, default config check, privacy guide |
 | Decision model never determines eligibility/quota/capability/context fit or answers chat | spec Scope/§ 2/§ 7; ADR-0017 | T137–T138, T143 | utility isolation/no `/v1/models`/no chat dispatch/eligibility tests |
 | Milestone verification and honest integration state | spec § 12; SDD workflow | T152 | `make check`, `make test-hermetic`, scenario traceability, separate merge/closure states |
@@ -382,13 +404,15 @@ states without claiming a state that has not happened.
 - **Design gate:** Batch 0 must merge before Batch 1 production code.
 - **Privacy/isolation gate:** Batch 1 and Batch 2 controls must pass before
   Batch 3 scoring/shadow is enabled.
-- **Promotion gate:** active mode and any influence beyond default near-tie policy
-  require T149 evidence satisfying all spec § 12 criteria and the spec § 12.1
-  calibration procedure; otherwise stay shadow/disabled and record why.
-- **Calibration gate:** weight magnitude, near-tie margin and policy are selected
-  only from recorded shadow replays using the pre-declared grid, separate
-  validation evidence where available and the smallest qualifying value. No
-  runtime auto-tuning or selection based only on classifier labels is allowed.
+- **Promotion gate:** active mode and any policy change (including
+  `quality_first` opt-in or changing the default) require T149 evidence
+  satisfying all spec § 12 criteria and the spec § 12.1 calibration procedure;
+  otherwise stay shadow/disabled and record why.
+- **Calibration gate:** weight magnitude, selection policy and (under
+  `quality_first`) near-tie margin are selected only from recorded shadow replays
+  using the pre-declared grid, separate validation evidence where available and
+  the smallest qualifying value. No runtime auto-tuning or selection based only
+  on classifier labels is allowed.
 - **No paid path gate:** any deviation toward paid/billing/automatic upgrade is
   out of scope and must not be implemented as a fallback; stop and record if
   verified provider terms cannot satisfy strict $0.

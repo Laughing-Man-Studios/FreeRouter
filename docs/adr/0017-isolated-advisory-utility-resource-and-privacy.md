@@ -268,9 +268,9 @@ trusted-plane policy label until such a feature exists.
 - **One extra network call may add latency up to the configured timeout.** Cache,
   breaker, quota gates, strict timeout and shadow-before-active reduce impact but
   do not eliminate it.
-- **Shadow and even near-tie active mode consume dedicated free-tier quota** and
-  send a minimized excerpt to a third party. Operators can disable the block,
-  disable clients or rely on cache; the cost is inherent to the feature.
+- **Shadow and active mode both consume dedicated free-tier quota** and send a
+  minimized excerpt to a third party. Operators can disable the block, disable
+  clients or rely on cache; the cost is inherent to the feature.
 - **Per-client disable is spoofable** on the trusted plane and cannot enforce
   isolation against a caller with header access until client auth exists.
 - **Process-local cache/cooldown/breaker/latch reset on restart**, losing cache

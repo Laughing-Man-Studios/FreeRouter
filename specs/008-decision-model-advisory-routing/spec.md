@@ -7,11 +7,18 @@
 
 ## Purpose
 
+M8's global definition of "best" is **the cheapest model that will adequately
+complete the request**, not the highest-quality model available. For example, a
+relatively simple task must select Muse Ember over Gemini Neon when Muse Ember is
+adequate and significantly cheaper against the configured token/quota limits.
+This definition amends ROADMAP §3.9 and CONSTITUTION §2.4.
+
 Add an optional, advisory stage to `model = free` routing in which a separate
 decision model answers a small, versioned set of questions about the request
 (task type, difficulty, need for deep reasoning) and its signals adjust scoring
-**only among already-eligible candidates**. Signals never decide eligibility and
-the decision model never answers chat requests.
+**only among already-eligible candidates** so the default `cheapest_adequate`
+policy prefers cheaper models that still meet the request's demand. Signals never
+decide hard eligibility and the decision model never answers chat requests.
 
 The stage is opt-in per deployment and off by default. When it is disabled,
 skipped, or unavailable, routing is identical to the existing Milestone 4
@@ -32,8 +39,10 @@ M8 specifies and implements an advisory stage consisting of:
 - deterministic input minimization, size-cap skipping, TTL caching and per-client
   disable controls;
 - bounded, explainable adjustments to configured metric weights among eligible
-  candidates, governed by an explicit quota-conservation policy whose default
-  preserves §3.9 `best_model_always` behavior;
+  candidates, including a relative quota/token `cost` dimension, governed by an
+  explicit `selection_policy` whose default `cheapest_adequate` implements the
+  global "best = cheapest adequate" definition (ROADMAP §3.9; CONSTITUTION
+  §2.4) and whose `quality_first` mode is explicit opt-in;
 - shadow mode and a structured, content-free log record for every evaluated or
   skipped advisory decision;
 - graceful degradation, fail-closed free-tier handling and promotion criteria
@@ -54,7 +63,9 @@ present. Omitting the block means:
   runtime is constructed;
 - no prompt excerpt is sent to any third party;
 - `model = free` routing, logs, scores, tie-breaking, errors and explicit-model
-  behavior are unchanged from the existing M4/M5/M6 pipeline;
+  behavior are unchanged from the existing M4/M5/M6 baseline pipeline (the
+  clarified cheapest-adequate objective applies when the stage is configured;
+  the compatibility baseline remains exact when absent, skipped or failed);
 - no `/v1/models` entry, Admin API response or request parameter exposes the
   decision model.
 
@@ -114,7 +125,7 @@ advisory:
   model: "gemini-decision-1"                 # provider-native decision model id
   key_aliases: ["primary"]                   # dedicated slots, default ["primary"]
   mode: "shadow"                             # shadow | active, default shadow
-  quota_conservation_policy: "best_model_always"  # default option 1
+  selection_policy: "cheapest_adequate"      # default; quality_first is opt-in
   quota:                                     # required non-empty verified limits
     - resource: "requests"
       limit: <verified free-tier value>
@@ -135,9 +146,19 @@ advisory:
   cache_max_entries: 512                     # bounded cache entries
   timeout_seconds: 1.0                       # per-call client timeout
   max_weight_adjustment: 0.2                 # bounded reweighting, 0.0–0.5
-  near_tie_margin: 0.02                      # option 1 near-tie band
+  near_tie_margin: 0.02                      # quality_first near-tie band
   disabled_clients: []                       # exact client ids, see § 6
 ```
+
+Model routing metadata gains a positive `routing.cost` prior (relative free-tier
+quota/token consumption per request; lower is cheaper; operator-declared, never a
+dollar price) and `routing.weights` gains an optional `cost` weight. The
+`cheapest_adequate` policy requires a positive `routing.weights.cost` and a
+declared `routing.cost` on every candidate eligible for `model = free`; missing or
+invalid cost configuration fails startup validation. The `quality_first` policy
+ignores the cost weight and treats it as zero. When the `advisory` block is
+absent, disabled, skipped or failed, baseline Milestone 4/5 scoring is unchanged
+and no cost component is applied, preserving exact disabled/skipped parity.
 
 `key_aliases` follow the existing alias identifier rules, are unique, and are
 subject to the provider's configured compliance key cap (Google permits at most
@@ -272,15 +293,24 @@ quota-guarded and subject to these same privacy controls.
 ### 7. Eligible-candidate boundary and bounded influence
 
 Advisory signals enter **after** deterministic filtering and **only** adjust the
-configured weights (`quality`, `tool_support`, `latency`) used to score the
+configured weights (`quality`, `tool_support`, `latency`, and the relative
+quota/token `cost` dimension when the selected policy uses it) used to score the
 already-eligible candidates. They never:
 
 - add, remove or re-enable a candidate, or change capability/context/quota/
   cooldown/provider-enabled eligibility;
-- create a new weight dimension or modify the existing priors, M5 reliability
-  multiplier, observed-latency substitution, score formula or deterministic
-  config-order tie-break;
+- modify the existing priors except through the configured bounded adjustments,
+  M5 reliability multiplier, observed-latency substitution, score formula or
+  deterministic config-order tie-break;
 - affect exact-model selection or the excluded list.
+
+The additional `cost` dimension is an operator-declared relative free-tier
+quota/token cost prior (`routing.cost > 0`; lower is cheaper; never a dollar
+price, preserving strict $0). Its normalized component is:
+
+```text
+cost_component = 1 / (1 + routing.cost)        # cheaper prior -> higher component
+```
 
 For the initial mapping (`v1`), normalize each question's option probabilities to
 sum to one; a missing/invalid question contribution is neutral. Let the returned
@@ -293,7 +323,9 @@ r = clamp(2 * p(yes_deep_reasoning) - 1, -1, 1)
 t_tool = p(coding) + p(agentic_tool_use)
 t_latency = p(chat_summarization) + p(extraction)
 
-quality_bias  = clamp(d * c_difficulty + 0.5 * r * c_deep, -1, 1)
+effort_bias   = clamp(d * c_difficulty + 0.5 * r * c_deep, -1, 1)
+quality_bias  = effort_bias
+cost_bias     = -effort_bias
 tool_bias     = clamp(0.5 * t_tool * c_task, -1, 1)
 latency_bias  = clamp(-0.5 * d * c_difficulty - 0.25 * r * c_deep
                       + 0.25 * t_latency * c_task, -1, 1)
@@ -303,47 +335,59 @@ With `max_weight_adjustment` `M` in `[0.0, 0.5]`, the adjusted weights are:
 
 ```text
 delta_quality   = M * quality_bias
+delta_cost      = M * cost_bias
 delta_tool      = M * tool_bias
 delta_latency   = M * latency_bias
 adjusted_weight = base_weight * (1 + delta_dimension)
 ```
 
-A base weight of zero stays zero, and all factors are positive so the existing
-positive-total weight validation is preserved. Effective adjusted weights are
-normalized by their total exactly as M4 does, the existing M5 reliability
-multiplier is applied to the resulting base score, and the final score is clamped
-to `[0, 1]` as before. Every adjustment factor, effective weight, baseline score,
-adjusted score and delta is recorded. Setting `max_weight_adjustment` to `0`
-yields no score change.
+For easy/low-demand requests `quality_bias` is negative and `cost_bias` is
+positive, so the quality weight shrinks and the cost weight grows; for demanding
+requests the reverse occurs, preferring a more capable model when adequacy
+requires it. A base weight of zero stays zero, and all factors are positive so the
+existing positive-total weight validation is preserved. Effective adjusted
+weights are normalized by their total exactly as M4 does, the existing M5
+reliability multiplier is applied to the resulting base score, and the final
+score is clamped to `[0, 1]` as before. Every adjustment factor, effective weight,
+baseline score, adjusted score and delta is recorded. Setting
+`max_weight_adjustment` to `0` yields no score change. The mapping is versioned
+with the question set; changing it requires a recorded decision, not merely a
+configuration edit of option labels.
 
-The mapping is versioned with the question set. Changing the mapping requires a
-recorded decision, not merely a configuration edit of option labels.
+### 8. Selection policy
 
-### 8. Quota-conservation policy
+The explicit configuration flag `advisory.selection_policy` chooses between two
+policies. It implements the clarified global definition that "best" means the
+cheapest model that will adequately complete the request (ROADMAP §3.9;
+CONSTITUTION §2.4).
 
-The explicit configuration flag `advisory.quota_conservation_policy` chooses
-between two policies:
-
-1. **`best_model_always`** (default; preserves §3.9 quality-first concentration).
-   Advisory signals may only reorder candidates that are near-ties in the
-   baseline score. Candidates whose baseline score is within `near_tie_margin` of
-   the top baseline score form the near-tie band; signals may choose the highest
-   adjusted score within that band, but no candidate outside the band can win.
-   Signals are always logged and inform logs; they do not admit ineligible models
-   or override the baseline top outside the band. The default near-tie margin is
-   `0.02` on the normalized `[0, 1]` score; `0` restricts influence to exact
-   ties.
-2. **`best_model_when_it_matters`** (explicit opt-in; does not change the default
-   or §3.9 without a future amendment). Signals may adjust scoring across all
-   eligible candidates, allowing e.g. lower-difficulty requests to be steered
-   toward lower-quality/faster candidates to conserve scarce top-model quota. No
-   eligible candidate is excluded and the adjustment remains bounded by
-   `max_weight_adjustment`.
+1. **`cheapest_adequate`** (default). Signals may adjust scoring across all
+   eligible candidates using the bounded cost-aware weights in § 7. The policy
+   prefers the lowest relative quota/token-cost candidate that is expected to
+   complete the request adequately: simple requests reduce quality emphasis and
+   raise cost emphasis (for example, selecting Muse Ember over Gemini Neon when
+   Muse Ember is adequate and cheaper against set token limits), while demanding
+   requests raise quality emphasis so a stronger candidate wins when needed. No
+   eligible candidate is excluded or added; hard constraints and adequacy of
+   declared capability remain deterministic requirements. Every candidate's cost
+   prior, adjusted weight, baseline/adjusted score and selection are recorded.
+2. **`quality_first`** (explicit opt-in; ignores the cost weight, treating it as
+   zero). Preserves the earlier quality-first concentration behavior: advisory
+   signals may only reorder candidates that are near-ties in the baseline score.
+   Candidates whose baseline score is within `near_tie_margin` of the top
+   baseline score form the near-tie band; signals may choose the highest adjusted
+   score within that band, but no candidate outside the band can win. Signals are
+   always logged; they do not admit ineligible models or override the baseline
+   top outside the band. Default `near_tie_margin` is `0.02` on the normalized
+   `[0, 1]` score; `0` restricts influence to exact ties. Choosing
+   `quality_first` never changes the default silently and requires explicit
+   configuration.
 
 In both policies, the winner is chosen deterministically from the effective
 scores with configuration-order tie-breaking. No history, adaptive state or
 stickiness is added by M8; repeated requests with the same inputs remain
-deterministic.
+deterministic. When signals are disabled, skipped or invalid, baseline M4/M5
+scoring applies unchanged regardless of the configured policy.
 
 ### 9. Shadow mode
 
@@ -375,9 +419,10 @@ and closed-schema (`extra="forbid"`) and includes:
   `{question_id, option_probabilities, confidence}` records;
 - `signals_applied` (true only when valid signals actually influenced scoring),
   `weight_adjustments` and `adjusted_weights`, and per-eligible-model
-  `score_adjustments` containing baseline score, adjusted score and delta;
+  `score_adjustments` containing declared relative cost prior, baseline score,
+  adjusted score and delta;
 - `baseline_selected`, `hypothetical_selected` and the actual `selected`;
-- `latency_ms`, `cache_hit` and the policy in force.
+- `latency_ms`, `cache_hit` and the `selection_policy` in force.
 
 The routing log includes this record through the explicit logging allowlist. It
 never includes the input excerpt, prompts' raw user text, credentials, provider
@@ -430,9 +475,10 @@ met and recorded in the milestone report:
    hypothetical choices must show no regression in observed request success or
    tool-call validity and no increase in retries, and must improve at least one
    primary outcome: observed success rate or tool-call validity by at least 2
-   percentage points, mean observed latency by at least 10%, or (under option 2)
-   projected consumption of the baseline top model's chat quota by at least 10%
-   without an outcome regression.
+   percentage points, mean observed latency by at least 10%, or projected
+   relative quota/token consumption reduction of at least 10% versus baseline
+   without an outcome regression (the primary outcome for the default
+   `cheapest_adequate` policy).
 4. **Privacy and documentation review:** logs contain no excerpt, prompt, secret
    or raw provider error text; per-client disable and input minimization behave
    as specified; operator/privacy documentation records the enabled state and
@@ -448,9 +494,9 @@ skip reasons, quota and tier status, metric deltas and the promotion decision.
 
 The magnitude of advisory influence is a deliberate operator calibration, not an
 automatic or adaptive process. `max_weight_adjustment` is the primary magnitude
-control; `near_tie_margin` and `quota_conservation_policy` determine whether a
-change in score can affect the winner. Calibration is performed against recorded
-shadow evidence before promotion:
+control; `near_tie_margin` (under `quality_first`) and `selection_policy`
+determine whether a change in score can affect the winner. Calibration is
+performed against recorded shadow evidence before promotion:
 
 1. **Define the objective and guardrails first.** Select the primary outcome from
    the § 12 outcome thresholds before examining candidate values. Guardrails
@@ -461,11 +507,12 @@ shadow evidence before promotion:
 2. **Replay shadow records offline.** Recompute adjusted weights, scores and
    hypothetical selections from recorded advisory records for a pre-declared grid
    of `max_weight_adjustment` values across `[0, 0.5]`, including at least `0`,
-   `0.1`, `0.2`, `0.3`, `0.4` and `0.5`. Under `best_model_always`, also evaluate
+   `0.1`, `0.2`, `0.3`, `0.4` and `0.5`. Under `quality_first`, also evaluate
    candidate `near_tie_margin` values including `0`, the default `0.02`, and at
-   least one wider value. Evaluate each quota-conservation policy separately.
-   Calibration makes no decision-model call and spends no additional utility
-   quota.
+   least one wider value. Evaluate each selection policy separately, with
+   relative quota/token consumption and adequacy/outcome guardrails as the
+   primary comparison for `cheapest_adequate`. Calibration makes no
+   decision-model call and spends no additional utility quota.
 3. **Use a separate validation period or sample** from the one used to choose the
    value where the evidence supports it. Do not claim success using only the same
    records that selected the value; record small-sample and overfitting
@@ -492,9 +539,13 @@ shadow evidence before promotion:
 4. Signals only adjust configured weights among eligible candidates within the
    configured `max_weight_adjustment`; scores are normalized and clamped and the
    existing M5 reliability multiplier, observed latency and config-order
-   tie-breaking remain unchanged.
-5. The default `quota_conservation_policy` is `best_model_always`, preserving
-   §3.9; option 2 is opt-in and never changes the default silently.
+   tie-breaking remain unchanged. Under `cheapest_adequate`, the relative
+   quota/token `cost` weight and `routing.cost` priors participate; under
+   `quality_first`, the cost weight is treated as zero.
+5. The default `selection_policy` is `cheapest_adequate`, implementing the
+   clarified global definition that "best" means the cheapest model that will
+   adequately complete the request (ROADMAP §3.9; CONSTITUTION §2.4);
+   `quality_first` is explicit opt-in and never changes the default silently.
 6. Every decision-model call uses only the minimized latest-user/system excerpt
    within the configured cap, excludes tool outputs and file/non-text content by
    default, and sends all questions in one call sharing one input.
@@ -522,10 +573,10 @@ shadow evidence before promotion:
     has a content-free `advisory` record in structured logs; no excerpt, secret
     or raw provider error text is logged.
 15. No exploratory rubric scoring of responses is implemented in M8.
-16. Weight magnitude and near-tie policy are calibrated offline from recorded
-    shadow evidence before promotion; the smallest setting meeting the outcome
-    and guardrail criteria is chosen, and no automatic tuning or live search is
-    implemented.
+16. Weight magnitude, selection policy and (under `quality_first`) near-tie
+    margin are calibrated offline from recorded shadow evidence before
+    promotion; the smallest setting meeting the outcome, adequacy and guardrail
+    criteria is chosen, and no automatic tuning or live search is implemented.
 
 ## Acceptance Scenarios
 
@@ -540,10 +591,13 @@ shadow evidence before promotion:
    with signal-adjusted weights; the maximum weight change never exceeds
    `max_weight_adjustment`, scores remain in `[0, 1]`, and M5 reliability and
    latency rules still apply.
-4. **Default policy.** With `quota_conservation_policy` omitted, candidates
-   outside the near-tie margin retain baseline ranking and signals only inform
-   logs or break near-ties; `best_model_when_it_matters` must be explicitly set
-   to allow broader reordering.
+4. **Default policy.** With `selection_policy` omitted, `cheapest_adequate`
+   applies cost-aware bounded scoring so simple requests prefer the cheapest
+   eligible model expected to complete adequately (for example a cheaper
+   token-limit candidate over a stronger one), while demanding requests raise
+   quality emphasis so a stronger candidate wins when needed; `quality_first`
+   must be explicitly set to restrict influence to the near-tie band and ignore
+   the cost weight.
 5. **Shadow mode.** In `mode: shadow`, a valid signal that would produce a
    different hypothetical winner yields baseline `selected`, weights and
    candidate ordering, while logs contain the signals, adjustments and
@@ -586,10 +640,11 @@ shadow evidence before promotion:
     in logs; malformed/duplicate question definitions fail startup validation.
 16. **Weight calibration.** Recorded shadow decisions can be replayed offline
     across the pre-declared `max_weight_adjustment` and (under
-    `best_model_always`) `near_tie_margin` grid without additional provider calls;
-    the selected value is the smallest that meets the defined outcome and
-    guardrails, or the report records that no value qualifies; the chosen value,
-    sample, policy and limitations are recorded and no automatic tuning occurs.
+    `quality_first`) `near_tie_margin` grid without additional provider calls;
+    the selected value is the smallest that meets the defined outcome, adequacy
+    and guardrails, or the report records that no value qualifies; the chosen
+    value, sample, policy and limitations are recorded and no automatic tuning
+    occurs.
 
 ## Edge Cases
 
@@ -667,9 +722,15 @@ behavior with no paid fallback.
   policy signal, not an authority; absent/malformed values map to `unidentified`,
   which can be disabled. This is sufficient for the single-user private
   deployment and is not claimed as adversarial multi-tenant isolation.
-- **Quota-conservation default.** `best_model_always` (option 1) is the default
-  to preserve §3.9. Option 2 is explicit opt-in; no amendment to §3.9 is required
-  while the default is preserved.
+- **Cheapest-adequate default.** On 2026-12-30 the operator amended ROADMAP
+  §3.9 and CONSTITUTION §2.4 so "best" means the cheapest model that will
+  adequately complete the request. `cheapest_adequate` is therefore the default
+  `selection_policy`; `quality_first` preserves the earlier near-tie behavior as
+  an explicit opt-in. Relative quota/token cost is modelled as an
+  operator-declared `routing.cost` prior (lower is cheaper), not a dollar price,
+  preserving strict $0; adequacy is enforced through deterministic capability/
+  context eligibility plus the bounded signal-driven quality/cost weight
+  adjustment.
 - **Promotion criteria.** Criteria in § 12 are defined before implementation and
   combine coverage, operational/$0 health and outcome non-regression/improvement
   with a minimum disagreement sample; promotion is explicit, never automatic.
