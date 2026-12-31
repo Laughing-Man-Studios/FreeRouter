@@ -82,6 +82,11 @@ under *Continuous integration*.
 Batch PRs target the milestone's integration branch (`M1`, `M2`, ...),
 never `main`.
 
+Nothing may be merged into a milestone branch until the user has reviewed
+all changes and explicitly approved the merge. Opening the PR with green
+CI and a mergeable state is not approval; stop there and report it as
+awaiting review.
+
 Every PR must have its metadata fields filled out before it is opened or
 treated as ready for review, including the GitHub milestone. Mirror the
 established PR conventions: set the base branch to the milestone branch,

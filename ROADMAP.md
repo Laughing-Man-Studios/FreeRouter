@@ -4,14 +4,14 @@
 
 Build a personal, single-user service that behaves similarly to OpenRouter's `openrouter/free` model API: it exposes an OpenAI-compatible API, maintains a pool of API keys for providers that offer free model/API tiers, routes requests to eligible free models, tracks usage, and avoids unnecessary exhaustion of provider/model limits.
 
-The immediate purpose is to use the service with the user's own applications, especially a local OpenHands instance. The long-term goal is an intelligent router that can inspect the requirements of a request, identify the models that are capable of satisfying them, account for remaining free-tier capacity and observed provider health, and select the highest-quality eligible model rather than simply distributing work evenly.
+The immediate purpose is to use the service with the user's own applications, especially a local OpenHands instance. The long-term goal is an intelligent router that can inspect the requirements of a request, identify the models that are capable of satisfying them, account for remaining free-tier capacity and observed provider health, and select the cheapest eligible model expected to adequately complete the request rather than the highest-quality model or simply distributing work evenly. When this roadmap says "best", it means the cheapest model that will adequately complete the request.
 
 ### Core product principles
 
 1. **Strictly $0 provider spend.** The router must never automatically fall back to paid capacity. When all eligible free capacity is exhausted, the request fails rather than incurring a charge.
 2. **OpenAI compatibility first.** The public API should stay as close as practical to OpenAI conventions so applications such as OpenHands can use the router with minimal or no client-side changes.
 3. **Incremental complexity.** MVP routing is intentionally simple. More sophisticated routing is introduced only after the basic proxy, key pooling, persistence, and quota tracking are reliable.
-4. **Answer quality over distribution.** Future routing should prefer the model expected to produce the highest-quality answer that satisfies the request. Even distribution of requests across models is not a goal by itself.
+4. **Cheapest adequate model over distribution.** Future routing should prefer the lowest-cost model expected to adequately complete the request. A simple task should use a cheaper adequate model (for example, Muse Ember instead of Gemini Neon) to conserve token limits; paying extra quality the request does not need is not a goal, and neither is even distribution of requests across models.
 5. **Provider adapters own provider quirks.** The internal architecture should normalize requests/responses while allowing each provider adapter to handle native API differences explicitly.
 6. **No external services in MVP.** The first usable version should run as a single node with local persistence and no Redis, hosted database, queue, or other required external service.
 7. **Private by default.** The MVP is intended for one user. Production-grade authentication, multi-tenancy, administration, and remote management are later milestones.
@@ -285,52 +285,52 @@ Keep routing policy out of the primary OpenAI-compatible request schema initiall
 
 ### 3.9 Routing Policy
 
-The eventual routing engine should optimize first for the probability of producing the best answer while satisfying all hard constraints.
+The eventual routing engine should optimize first for the **cheapest model that will adequately complete the request** while satisfying all hard constraints. "Best" in this roadmap means cheapest adequate, not highest quality available. A model is adequate when it satisfies the request's structural and capability requirements and is expected to complete it to an acceptable standard; among adequate candidates, lower relative free-tier quota/token consumption wins.
 
 The rough priority is:
 
 1. **Free/quota availability is a hard constraint.** A model with no usable free capacity cannot be selected.
-2. **Answer quality is the dominant optimization objective.** Coding and reasoning ability are dimensions of answer quality rather than separate top-level objectives.
-3. **Tool capability is highly important** because OpenHands uses tools heavily.
-4. **Capability fit matters.** Context size and required request features must be satisfied.
+2. **Capability fit and adequacy are required.** Context size, required request features and enough expected capability/quality to complete the request must be satisfied. Coding and reasoning ability are dimensions of adequacy when a request needs them, not unconditional goals.
+3. **Cost/quota efficiency is the primary optimization among adequate candidates.** Prefer the candidate that consumes the least relative free-tier quota/token capacity against configured limits. For example, a relatively simple task should select Muse Ember over Gemini Neon when Muse Ember is adequate and significantly cheaper against the configured token limits.
+4. **Tool capability matters** because OpenHands uses tools heavily (and is a hard requirement when tools are present).
 5. **Reliability and provider health matter.** Recent failures should affect eligibility or scoring.
-6. **Latency matters, but is intentionally lower priority.** The project prefers a slower correct answer to a faster incorrect answer.
+6. **Latency matters, but is intentionally lower priority.** The project prefers an adequate, quota-efficient answer to a faster inadequate one.
 
 ### Configurable weighting system
 
-The first automatic model-selection algorithm should support configurable weights for dimensions such as:
+The model-selection algorithm should support configurable weights/priors for dimensions such as adequacy capability (quality), relative quota/token cost, tool support, reliability and latency:
 
 ```yaml
 routing:
   weights:
-    answer_quality: 0.50
+    quality: 0.30       # capability/adequacy
+    cost: 0.40          # relative free-tier quota/token cost (lower is cheaper)
     tool_support: 0.15
-    reliability: 0.15
-    quota: 0.15
+    reliability: 0.10
     latency: 0.05
 ```
 
-These values are illustrative only. The actual defaults should be established once the first model registry exists.
+These values are illustrative only. The actual defaults and schema are established by the milestone specifications (M4/M5 static scoring; M8 adds the cost-aware advisory policy).
 
 The score should only be calculated among models that satisfy all hard requirements and have usable free capacity.
 
 ### Selection behavior
 
-Prefer the same best model while it remains eligible rather than deliberately distributing requests evenly.
+Prefer the same cheapest-adequate model while it remains eligible and adequate rather than deliberately distributing requests evenly.
 
 Conceptually:
 
 ```text
-Choose highest-quality eligible model
+Choose cheapest eligible model expected to adequately complete the request
         ↓
-keep using it while free capacity remains
+keep using it while it stays adequate and cost-preferred and free capacity remains
         ↓
-quota becomes unavailable
+request demand rises, quota becomes unavailable, or eligibility changes
         ↓
-select next-best eligible model
+select next-cheapest adequate eligible model
 ```
 
-This means the router intentionally concentrates traffic on the preferred model until a hard constraint forces a change.
+This means the router intentionally concentrates traffic on the preferred cheapest-adequate model until a hard constraint or request requirement forces a change.
 
 ---
 
@@ -595,7 +595,7 @@ M7  Extensible Provider Platform
  |  streamlined provider onboarding + expanded provider/model ecosystem
  v
 M8  Decision-Model Advisory Routing
- |  optional decision-model signals (Gemini Decision 1) feeding the scoring step
+ |  optional decision-model signals (Gemini Decision 2, falling back to Gemini Decision 1 on quota exhaustion) feeding the scoring step
 ```
 
 The schedule is intentionally loose. A reasonable working expectation is roughly **three times** the duration suggested by a typical weekend/1–2-week/1-month progression. That translates to a roughly three-month development horizon for the sequence, but milestones should be allowed to move based on actual complexity and available personal development time.
@@ -830,6 +830,14 @@ A request is never deliberately sent to a model that the local registry already 
 
 ## Milestone 4: Quality-First Free Router
 
+> **Amended 2026-12-30:** The global definition of "best" is now *cheapest
+> model that adequately completes the request* (§3.9, CONSTITUTION §2.4). The
+> M4 static quality-first scoring remains the compatibility baseline used when
+> the M8 advisory stage is absent, disabled or skipped; M8 introduces the
+> cost-aware cheapest-adequate default policy and quality-first becomes an
+> explicit opt-in. The M4 milestone name and historical deliverables are
+> retained.
+
 ### Milestone 4: Objective
 
 Introduce the first true `model = free` style routing behavior.
@@ -885,7 +893,7 @@ filter exhausted/cooling models
    ↓
 score remaining models
    ↓
-choose highest-quality candidate
+choose cheapest adequate candidate (M4 baseline: highest-quality qualifying candidate)
 ```
 
 ### Milestone 4: Exit criteria
@@ -1023,10 +1031,14 @@ The precise level of automation depends on what each provider exposes reliably.
 ### Milestone 8: Objective
 
 Add an optional, advisory stage to the `model = free` routing decision in which a
-fast decision model, initially Google's Gemini Decision 1 (`gemini-decision-1`),
+fast decision model, initially Google's Gemini Decision 2 (`gemini-decision-2`),
 answers a small fixed set of questions about the request (task type, difficulty,
+with Gemini Decision 1 (`gemini-decision-1`) as fallback used only when Decision 2 quota is exhausted),
 need for deep reasoning). Those answers adjust how already-eligible candidates are
-scored. They never decide eligibility.
+scored so the default policy selects the **cheapest eligible model expected to
+adequately complete the request** — for example, Muse Ember over Gemini Neon for a
+simple task when it is cheaper against token limits. They never decide
+eligibility.
 
 Whenever the advisory stage is disabled, skipped, or unavailable, the router must
 behave exactly as it did at the end of Milestone 4.
@@ -1036,7 +1048,10 @@ behave exactly as it did at the end of Milestone 4.
 A decision model scores predefined options in a single forward pass and returns
 probabilities and confidence values instead of generated text, with no output
 tokens. Gemini Decision 1 was released on 2026-11-11 alongside the Gemini Decisions
-API, which is in preview.
+API, which is in preview. M8 uses Gemini Decision 2 as the primary model and
+Gemini Decision 1 only as fallback when Decision 2 quota is exhausted; whether
+their free-tier limits are separate per model or shared per project must be
+verified before implementation (a shared limit creates no extra capacity).
 
 The following figures come from launch coverage and third-party guides, not from
 Google's own reference pages. **Verify them against Google's pricing and rate-limit
@@ -1077,25 +1092,35 @@ pages before implementation:**
   agentic clients such as OpenHands, classify once per user turn or session, not on
   every step of a tool loop. Cache signals by input hash with a TTL.
 - **Bounded influence on scoring.** Signals adjust the configured weights among
-  eligible candidates only (for example, the weight on answer quality scales with
-  predicted difficulty). A signal can reorder candidates but can never admit an
-  ineligible one. Maximum adjustment is configurable.
-- **Graceful degradation.** A timeout, error, cooldown or exhausted decision quota
-  skips the stage and routes with plain Milestone 4 scoring. A decision-model
-  failure never fails the user's request. A simple circuit breaker stops repeated
-  calls while it is unhealthy.
+  eligible candidates only (for example, the weight on quality/adequacy scales up
+  with predicted difficulty while the weight on relative quota/token cost rises
+  for simple requests, selecting the cheapest adequate model). A signal can
+  reorder candidates but can never admit an ineligible one. Maximum adjustment is
+  configurable. Models carry an operator-declared relative quota/token cost prior
+  (not a dollar price) used by the default `cheapest_adequate` selection policy;
+  `quality_first` is an explicit opt-in policy.
+- **Graceful degradation.** A timeout, non-quota error, cooldown or exhausted
+  decision quota skips the stage and routes with plain Milestone 4 scoring. A
+  decision-model failure never fails the user's request. A simple circuit breaker
+  stops repeated calls while it is unhealthy. Primary (Gemini Decision 2) quota
+  exhaustion — local gate or typed quota/rate-limit error — attempts the
+  fallback model (Gemini Decision 1) at most once for that request; other failures
+  do not trigger fallback.
 - **Strict $0 enforcement.** Use a dedicated Google project with no billing account
   attached. If usage ever indicates a non-free tier, fail closed by disabling the
   advisory stage. There is no paid fallback. Decision-model quota is tracked per
-  project, so additional keys in the same project are not counted as additional
-  capacity.
+  project and per decision model (`quota` for the primary, `fallback_quota` for
+  the fallback), so additional keys in the same project are not counted as
+  additional capacity and a shared provider limit is never double-counted.
 - **Privacy controls.** The advisory stage is opt-in per deployment and off by
   default, because it sends prompt excerpts to a third party even when the request
   is then routed to a different provider. It can be disabled per client, and the
   behavior is documented alongside §8.
 - **Explainable decisions.** Routing logs record the questions asked, the returned
-  probabilities/confidence, whether the signals were applied, the resulting score
-  adjustments, the latency, and the skip reason when the stage did not run.
+  probabilities/confidence, whether the signals were applied, the resulting
+  adequacy/cost score adjustments, baseline versus hypothetical selection, the
+  decision model used and whether quota fallback was used, the latency, and the
+  skip reason when the stage did not run.
 - **Shadow mode.** The stage can run in observe-only mode: signals and the
   hypothetical choice are logged, but routing is unchanged.
 
@@ -1115,37 +1140,37 @@ decision quota available, input within size cap?
    ├─ no  → score with default weights
    └─ yes → decision-model call → task / difficulty / reasoning signals
                 ↓
-         adjust weights (bounded) and score remaining models
+         adjust weights (bounded, including relative cost) and score remaining models
    ↓
-choose highest-scoring candidate (sticky while eligible)
+choose cheapest adequate eligible candidate (sticky while eligible/adequate)
 ```
 
-### Design decision to resolve in this milestone
+### Design decision resolved in this milestone (2026-12-30)
 
-§3.9 says to prefer the highest-quality eligible model and to concentrate traffic
-on it until a hard constraint forces a change. A difficulty signal makes a different
-policy possible: reserve the scarce free capacity of the best model for requests
-that need it, and send easy requests to lower-ranked models.
+§3.9 now defines "best" as the cheapest model that will adequately complete the
+request (CONSTITUTION §2.4 amended accordingly). The policy is exposed as
+`advisory.selection_policy`:
 
-Choose and document one of:
+1. **`cheapest_adequate` (default).** Signals may adjust scoring across eligible
+   candidates so simple requests are steered toward cheaper models that still
+   complete adequately, conserving scarce token/quota capacity of stronger models.
+2. **`quality_first` (explicit opt-in).** Preserves the earlier quality-first
+   concentration behavior: signals only reorder near-ties and cost weighting is
+   ignored.
 
-1. **Best model always** (current §3.9 behavior). Signals only break near-ties and
-   inform logs.
-2. **Best model when it matters.** Signals may steer easy requests away from the
-   top model to conserve its quota.
-
-Expose the choice as a configuration flag, defaulting to option 1 so existing
-behavior is preserved. If option 2 is adopted as the default, amend §3.9
-accordingly.
+Both policies keep deterministic eligibility, tie-breaking and opt-in promotion;
+the default is `cheapest_adequate` and changing it silently is not allowed.
 
 ### Rollout and promotion criteria
 
 1. Run in shadow mode against real workloads, including OpenHands runs.
 2. Compare the advisory stage's hypothetical choices with the baseline and with
-   observed outcomes (request success, tool-call success, retries).
+   observed outcomes (request success, tool-call success, retries) and relative
+   free-tier quota/token consumption.
 3. Define the promotion criteria at the start of the milestone. For example:
-   advisory-influenced selections show better observed outcomes than baseline
-   selections while staying within the free-tier budget.
+   advisory-influenced selections show no adequacy/outcome regression and reduce
+   quota/token consumption versus baseline while staying within the free-tier
+   budget.
 4. Enable influence on routing only after those criteria are met.
 
 ### Exploratory follow-on (optional)
@@ -1166,11 +1191,14 @@ controls, because it would send model outputs to a third party.
 ### Milestone 8: Exit criteria
 
 With the advisory stage enabled, the router uses decision-model signals to adjust
-scoring among eligible candidates, and every such decision is understandable from
-structured logs. With the stage disabled or unavailable, routing is identical to
-Milestone 4. The stage has completed a shadow-mode evaluation against the agreed
-promotion criteria, operates within the free-tier limits, and the quota-conservation
-policy has been explicitly chosen and documented.
+scoring among eligible candidates so the default policy selects the cheapest
+adequate model, and every such decision is understandable from structured logs.
+With the stage disabled or unavailable, routing is identical to Milestone 4. The
+stage has completed a shadow-mode evaluation against the agreed promotion criteria
+(including no adequacy/outcome regression and reduced quota/token consumption),
+operates within the free-tier limits, and the selection policy has been explicitly
+chosen and documented with `cheapest_adequate` as the default and `quality_first`
+as explicit opt-in.
 
 ---
 
@@ -1407,6 +1435,6 @@ Each concern should have a narrow interface so that the project's routing intell
 
 At the end of this requirements/grill-me session, the project can be summarized as follows:
 
-> **Build a strictly $0, single-user, single-node LLM routing proxy that presents an OpenAI-compatible API, initially forwards exact-model requests through Google and Mistral using a small pooled set of API keys, persists enough local state to avoid immediately overshooting free-tier limits after restarts, and progressively evolves into a capability-aware, quality-first intelligent router that selects the best available free model for each request.**
+> **Build a strictly $0, single-user, single-node LLM routing proxy that presents an OpenAI-compatible API, initially forwards exact-model requests through Google and Mistral using a small pooled set of API keys, persists enough local state to avoid immediately overshooting free-tier limits after restarts, and progressively evolves into a capability-aware, cost-efficient intelligent router that selects the cheapest adequate free model for each request.**
 
 The first release should be deliberately boring: it needs to pass requests correctly, keep simple accounting, survive restarts, provide useful logs, and work with the user's real OpenHands workload. The sophistication belongs in later milestones, after each underlying layer has proven itself.
