@@ -52,6 +52,19 @@ The alias is the only key identifier permitted in a log line or the database
 alias cannot smuggle a newline, a quote, or a path separator into a log record.
 """
 
+CLIENT_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+"""Bounded ASCII identifier pattern for ``X-Router-Client-Id`` and ``disabled_clients``.
+
+Matched with :meth:`re.Pattern.fullmatch` without stripping so leading/trailing
+whitespace and trailing newlines are rejected (fail-closed, spec §6).
+"""
+
+
+def is_valid_client_id(value: str) -> bool:
+    """Return True if ``value`` is a valid bounded advisory client identifier."""
+    return CLIENT_ID_PATTERN.fullmatch(value) is not None
+
+
 DEFAULT_KEY_ALIASES = ("primary",)
 """The alias used when a model does not declare any.
 
@@ -638,10 +651,12 @@ class AdvisoryConfig(BaseModel):
     def _validate_disabled_clients(cls, value: list[str]) -> list[str]:
         seen: set[str] = set()
         for client_id in value:
-            if not client_id or not client_id.strip():
-                raise ValueError("advisory.disabled_clients entries must be non-empty.")
-            if len(client_id) > 128:
-                raise ValueError("advisory.disabled_clients entry exceeds 128 characters.")
+            if not is_valid_client_id(client_id):
+                raise ValueError(
+                    "advisory.disabled_clients entries must match "
+                    "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ (no spaces, slashes, quotes, "
+                    "non-ASCII, or control characters)."
+                )
             if client_id in seen:
                 raise ValueError(f"duplicate advisory.disabled_clients entry '{client_id}'.")
             seen.add(client_id)
