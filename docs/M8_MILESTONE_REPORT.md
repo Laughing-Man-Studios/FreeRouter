@@ -72,11 +72,12 @@ Measured local repository state on `2027-01-01`:
 ## 4. Verification Results
 
 - `uv run ruff check .`: passed (`All checks passed!`)
-- `uv run ruff format --check .`: passed (`190 files already formatted`)
-- `uv run mypy --strict src/`: passed (`Success: no issues found in 76 source files`)
+- `uv run ruff format --check .`: passed
+- `uv run mypy --strict src/`: passed (`76 source files`)
 - `npx --yes markdownlint-cli2`: passed (`0 issues in 50 files`)
-- `make test-hermetic`: passed (`1229 passed, 1 warning in 62.55s`) with no provider, key-ring, or `ROUTER_ADVISORY_*` credentials set
+- `make test-hermetic`: passed with no provider, key-ring, or `ROUTER_ADVISORY_*` credentials set (including BSD `sed -En` prefix scrubbing verified on macOS with sentinel env vars)
 - `docker compose config -q`: passed with no `ROUTER_ADVISORY_*` set (`COMPOSE_DEFAULT_OK`) and verified optional pass-through with `ROUTER_ADVISORY_GOOGLE_KEY_PRIMARY=ci-advisory` (`ROUTER_ADVISORY_GOOGLE_KEY_SECONDARY: null`)
+- `make docker`: not run locally; PR #137 CI `Docker Build` job passed on GitHub Actions.
 
 ## 5. Carried Items & Explicit Non-Goals
 

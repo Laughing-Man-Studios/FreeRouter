@@ -1,16 +1,17 @@
 """Offline shadow-evaluation and weight-magnitude calibration replay (M8, spec §§12–12.1).
 
-Replays recorded ``routing_decision`` JSONL log lines (or explicit
-``ShadowDecisionSample`` records) purely offline with zero provider calls, zero
-database writes, zero config mutation, and no runtime auto-tuning.
+Replays recorded **shadow-mode** ``routing_decision`` JSONL log lines (or
+explicit ``ShadowDecisionSample`` records) purely offline with zero provider
+calls, zero database writes, zero config mutation, and no runtime auto-tuning.
 
 Because an ``AdvisoryDecisionRecord`` alone does not carry the base routing
 weights or per-candidate normalized components, the loader consumes either:
 
 1. A full ``routing_decision`` log line produced by ``JsonFormatter`` (which
    already carries ``weights``, ``candidates``, and ``advisory`` — no log
-   schema or allowlist widening is required), or
-2. A documented ``ShadowDecisionSample`` JSON object.
+   schema or allowlist widening is required). Only allowlisted top-level log
+   keys are accepted and non-shadow (``mode != "shadow"``) lines are rejected.
+2. A documented ``ShadowDecisionSample`` JSON object (``extra="forbid"``).
 """
 
 from __future__ import annotations
@@ -34,6 +35,7 @@ from free_router.advisory.scoring import (
 )
 from free_router.advisory.types import QuestionAnswer
 from free_router.core.config import RoutingWeights
+from free_router.core.logging import _ALLOWED_EXTRA_FIELDS
 
 __all__ = [
     "CALIBRATION_LIMITATION",
@@ -53,19 +55,23 @@ __all__ = [
     "MIN_QUALITY_GAIN_PP",
     "MIN_VALID_SIGNAL_RATE",
     "ObservedModelOutcome",
+    "PRE_ADMISSION_SKIP_REASONS",
     "PromotionCriteriaReport",
     "ShadowDecisionSample",
     "WorkloadClass",
     "WorkloadMetrics",
     "calibrate_shadow_samples",
+    "classify_sample_workload",
     "classify_workload",
     "evaluate_promotion_criteria",
+    "load_outcomes_json",
     "load_shadow_samples_jsonl",
     "main",
     "replay_candidate_setting",
 ]
 
 WorkloadClass = Literal["agentic_tool", "non_tool_chat", "other"]
+WorkloadSource = Literal["operator", "advisory_proxy", "mixed", "none"]
 SelectionPolicy = Literal["cheapest_adequate", "quality_first"]
 PrimaryOutcome = Literal["cost_reduction", "latency", "success_rate", "tool_validity"]
 
@@ -74,6 +80,20 @@ DEFAULT_MAGNITUDE_GRID: tuple[float, ...] = (0.0, 0.1, 0.2, 0.3, 0.4, 0.5)
 
 DEFAULT_NEAR_TIE_MARGIN_GRID: tuple[float, ...] = (0.0, 0.02, 0.05)
 """Pre-declared ``near_tie_margin`` grid for ``quality_first`` (spec §12.1)."""
+
+PRE_ADMISSION_SKIP_REASONS: frozenset[str] = frozenset(
+    {
+        "client_disabled",
+        "no_user_text",
+        "input_too_large",
+        "single_candidate",
+    }
+)
+"""Skip reasons that never reach an eligible decision-model call (spec §12)."""
+
+_ALLOWED_ROUTING_LOG_KEYS: frozenset[str] = frozenset(
+    {*_ALLOWED_EXTRA_FIELDS, "timestamp", "level", "logger", "message"}
+)
 
 # Spec §12 promotion thresholds
 MIN_DECISIONS = 100
@@ -90,12 +110,14 @@ _AGENTIC_TASKS = frozenset({"coding", "agentic_tool_use"})
 _NON_TOOL_TASKS = frozenset({"chat_summarization", "extraction"})
 
 CALIBRATION_LIMITATION = (
-    "Offline calibration replays recorded decision snapshots using fixed candidate sets, "
-    "stored normalized components, and operator-declared relative cost priors. It cannot "
-    "evaluate models excluded at record time or re-run the decision model on different "
-    "prompts/questions. Relative cost reduction reflects static routing.cost priors rather "
-    "than live billing. Results from synthetic fixtures verify tooling only and are never "
-    "live promotion evidence."
+    "Offline calibration replays recorded shadow decision snapshots using fixed candidate sets, "
+    "stored normalized components, and operator-declared relative cost priors. Logged "
+    "RankedCandidate components, scores, and multipliers are rounded to 3 decimal places, which "
+    "can cause slight divergence from full-precision live scoring on exact ties "
+    "(near_tie_margin=0). When operator workload_label is absent, workload classification falls "
+    "back to the advisory task_type answer as a proxy. Relative cost reduction reflects static "
+    "routing.cost priors rather than live billing. Results from synthetic fixtures verify tooling "
+    "only and are never live promotion evidence."
 )
 
 
@@ -120,6 +142,7 @@ class ShadowDecisionSample(BaseModel):
     weights: RoutingWeights
     candidates: tuple[CandidateSnapshot, ...] = Field(min_length=1)
     advisory: AdvisoryDecisionRecord
+    workload_label: WorkloadClass | None = None
 
 
 class ObservedModelOutcome(BaseModel):
@@ -131,7 +154,7 @@ class ObservedModelOutcome(BaseModel):
     success_rate: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
     tool_success_rate: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
     mean_latency_ms: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
-    retry_rate: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
+    retry_rate: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
     outcome_samples: int = Field(default=0, ge=0)
     tool_samples: int = Field(default=0, ge=0)
     latency_samples: int = Field(default=0, ge=0)
@@ -160,6 +183,7 @@ class WorkloadMetrics(BaseModel):
     sample_count: int
     disagreement_count: int
     disagreement_with_m5_count: int
+    outcome_evidence_present: bool
     mean_cost_reduction: float | None = None
     mean_latency_improvement: float | None = None
     success_rate_delta: float | None = None
@@ -189,12 +213,16 @@ class PromotionCriteriaReport(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     total_decisions: int
+    eligible_decision_calls: int
+    non_shadow_skipped_count: int = 0
     calendar_days: float
     agentic_decisions: int
     non_tool_decisions: int
+    workload_source: WorkloadSource
     valid_signal_count: int
     valid_signal_rate: float
     cache_hit_count: int
+    missing_skip_reason_count: int
     skip_reason_counts: dict[str, int]
     model_used_counts: dict[str, int]
     quota_fallback_used_count: int
@@ -203,9 +231,18 @@ class PromotionCriteriaReport(BaseModel):
     quota_breached: bool
     disagreement_count: int
     disagreement_with_m5_count: int
+    outcome_mean_cost_reduction: float | None = None
+    outcome_mean_latency_improvement: float | None = None
+    outcome_success_rate_delta: float | None = None
+    outcome_tool_validity_delta: float | None = None
+    outcome_retry_rate_delta: float | None = None
+    outcome_non_regression: bool
+    outcome_improved: bool
     coverage_met: bool
     health_and_zero_cost_met: bool
     outcome_met: bool
+    privacy_and_docs_reviewed: bool
+    criteria_1_to_3_met: bool
     unmet_criteria: tuple[str, ...]
     all_met: bool
 
@@ -218,13 +255,15 @@ class CalibrationReport(BaseModel):
     selection_policy: SelectionPolicy
     primary_outcome: PrimaryOutcome
     total_samples: int
+    non_shadow_skipped_count: int = 0
     calibration_samples: int
     validation_samples: int
     validation_split_used: bool
+    workload_source: WorkloadSource
     grid_results: tuple[GridPointResult, ...]
     selected_magnitude: float | None = None
     selected_near_tie_margin: float | None = None
-    recommendation: Literal["qualifying_candidate_found", "stay_shadow"]
+    recommendation: Literal["qualifying_candidate_found", "insufficient_evidence", "stay_shadow"]
     reason: str
     limitations: tuple[str, ...] = (CALIBRATION_LIMITATION,)
 
@@ -240,7 +279,7 @@ def _clamp(value: float, low: float, high: float) -> float:
 
 
 def classify_workload(advisory: AdvisoryDecisionRecord) -> WorkloadClass:
-    """Classify a decision record from its winning ``task_type`` probability."""
+    """Proxy classifier using the advisory response's winning ``task_type`` probability."""
     task_q = next((q for q in advisory.questions if q.question_id == "task_type"), None)
     if task_q is None or not task_q.option_probabilities:
         return "other"
@@ -250,6 +289,24 @@ def classify_workload(advisory: AdvisoryDecisionRecord) -> WorkloadClass:
     if winning_label in _NON_TOOL_TASKS:
         return "non_tool_chat"
     return "other"
+
+
+def classify_sample_workload(sample: ShadowDecisionSample) -> WorkloadClass:
+    """Return explicit operator ``workload_label`` when present, else advisory proxy."""
+    if sample.workload_label is not None:
+        return sample.workload_label
+    return classify_workload(sample.advisory)
+
+
+def _detect_workload_source(samples: Sequence[ShadowDecisionSample]) -> WorkloadSource:
+    if not samples:
+        return "none"
+    labeled = sum(1 for s in samples if s.workload_label is not None)
+    if labeled == len(samples):
+        return "operator"
+    if labeled == 0:
+        return "advisory_proxy"
+    return "mixed"
 
 
 def _answers_from_record(advisory: AdvisoryDecisionRecord) -> tuple[QuestionAnswer, ...]:
@@ -335,13 +392,22 @@ def _score_sample(
     return sorted(in_band, key=lambda item: (-item[2], item[0]))[0][1].model
 
 
-def _compute_slice_metrics(
-    workload: Literal["all", "agentic_tool", "non_tool_chat", "other"],
+def _compute_outcome_deltas(
     pairs: Sequence[tuple[ShadowDecisionSample, str]],
     *,
     outcomes: Mapping[str, ObservedModelOutcome],
-    primary_outcome: PrimaryOutcome,
-) -> WorkloadMetrics:
+) -> tuple[
+    int,
+    int,
+    float | None,
+    float | None,
+    float | None,
+    float | None,
+    float | None,
+    bool,
+    bool,
+]:
+    """Compute disagreement outcome deltas, non-regression, and improvement flags."""
     disagreements = 0
     disagreements_with_m5 = 0
     cost_reductions: list[float] = []
@@ -402,8 +468,56 @@ def _compute_slice_metrics(
     mean_tool = sum(tool_deltas) / len(tool_deltas) if tool_deltas else None
     mean_retry = sum(retry_deltas) / len(retry_deltas) if retry_deltas else None
 
+    outcome_evidence_present = disagreements_with_m5 > 0 and (
+        mean_succ is not None or mean_tool is not None or mean_retry is not None
+    )
+    non_regression = (
+        outcome_evidence_present
+        and (mean_succ is None or mean_succ >= 0.0)
+        and (mean_tool is None or mean_tool >= 0.0)
+        and (mean_retry is None or mean_retry <= 0.0)
+    )
+    improved = (
+        (mean_succ is not None and mean_succ >= MIN_QUALITY_GAIN_PP)
+        or (mean_tool is not None and mean_tool >= MIN_QUALITY_GAIN_PP)
+        or (mean_lat_imp is not None and mean_lat_imp >= MIN_LATENCY_IMPROVEMENT)
+        or (mean_cost_red is not None and mean_cost_red >= MIN_COST_REDUCTION)
+    )
+    return (
+        disagreements,
+        disagreements_with_m5,
+        mean_cost_red,
+        mean_lat_imp,
+        mean_succ,
+        mean_tool,
+        mean_retry,
+        outcome_evidence_present,
+        non_regression and improved,
+    )
+
+
+def _compute_slice_metrics(
+    workload: Literal["all", "agentic_tool", "non_tool_chat", "other"],
+    pairs: Sequence[tuple[ShadowDecisionSample, str]],
+    *,
+    outcomes: Mapping[str, ObservedModelOutcome],
+    primary_outcome: PrimaryOutcome,
+) -> WorkloadMetrics:
+    (
+        disagreements,
+        disagreements_with_m5,
+        mean_cost_red,
+        mean_lat_imp,
+        mean_succ,
+        mean_tool,
+        mean_retry,
+        outcome_evidence_present,
+        _any_improved,
+    ) = _compute_outcome_deltas(pairs, outcomes=outcomes)
+
     guardrails_passed = (
-        (mean_succ is None or mean_succ >= 0.0)
+        outcome_evidence_present
+        and (mean_succ is None or mean_succ >= 0.0)
         and (mean_tool is None or mean_tool >= 0.0)
         and (mean_retry is None or mean_retry <= 0.0)
     )
@@ -422,6 +536,7 @@ def _compute_slice_metrics(
         sample_count=len(pairs),
         disagreement_count=disagreements,
         disagreement_with_m5_count=disagreements_with_m5,
+        outcome_evidence_present=outcome_evidence_present,
         mean_cost_reduction=round(mean_cost_red, 6) if mean_cost_red is not None else None,
         mean_latency_improvement=round(mean_lat_imp, 6) if mean_lat_imp is not None else None,
         success_rate_delta=round(mean_succ, 6) if mean_succ is not None else None,
@@ -438,10 +553,18 @@ def evaluate_promotion_criteria(
     outcomes: Mapping[str, ObservedModelOutcome] | None = None,
     user_failure_count: int = 0,
     quota_breached: bool = False,
+    privacy_and_docs_reviewed: bool = False,
 ) -> PromotionCriteriaReport:
-    """Evaluate recorded shadow samples against spec §12 promotion criteria."""
+    """Evaluate recorded shadow samples against spec §12 promotion criteria.
+
+    Non-shadow records (``advisory.mode != "shadow"``) are excluded and counted
+    in ``non_shadow_skipped_count`` so active decisions can never contaminate
+    shadow-evaluation evidence.
+    """
     outcome_map = outcomes or {}
-    multi_candidate = [s for s in samples if len(s.candidates) > 1]
+    shadow_samples = [s for s in samples if s.advisory.mode == "shadow"]
+    non_shadow_skipped = len(samples) - len(shadow_samples)
+    multi_candidate = [s for s in shadow_samples if len(s.candidates) > 1]
     total = len(multi_candidate)
 
     if multi_candidate:
@@ -453,44 +576,69 @@ def evaluate_promotion_criteria(
     workload_counts: Counter[WorkloadClass] = Counter()
     skip_counts: Counter[str] = Counter()
     model_used_counts: Counter[str] = Counter()
+    eligible_calls = 0
     valid_signals = 0
     cache_hits = 0
+    missing_skip_reason = 0
     fallback_used = 0
     non_free_tier = 0
-    disagreements = 0
-    disagreements_with_m5 = 0
+    disagreement_pairs: list[tuple[ShadowDecisionSample, str]] = []
 
     for sample in multi_candidate:
         adv = sample.advisory
-        workload_counts[classify_workload(adv)] += 1
+        workload_counts[classify_sample_workload(sample)] += 1
         if adv.cache_hit:
             cache_hits += 1
         if adv.model_used is not None:
             model_used_counts[adv.model_used] += 1
         if adv.quota_fallback_used:
             fallback_used += 1
-        if adv.status in ("evaluated", "shadowed") and adv.questions:
-            valid_signals += 1
+
+        if adv.status == "skipped" and adv.skip_reason is None:
+            missing_skip_reason += 1
+
+        is_pre_admission_skip = (
+            adv.skip_reason is not None and adv.skip_reason.value in PRE_ADMISSION_SKIP_REASONS
+        )
+        if not is_pre_admission_skip:
+            eligible_calls += 1
+            if adv.status in ("evaluated", "shadowed") and adv.questions:
+                valid_signals += 1
+
         if adv.skip_reason is not None:
             skip_counts[adv.skip_reason.value] += 1
             if adv.skip_reason.value == "non_free_tier":
                 non_free_tier += 1
-        if (
-            adv.hypothetical_selected is not None
-            and adv.hypothetical_selected != adv.baseline_selected
-        ):
-            disagreements += 1
-            base_out = outcome_map.get(adv.baseline_selected)
-            hyp_out = outcome_map.get(adv.hypothetical_selected)
-            if (
-                base_out is not None
-                and hyp_out is not None
-                and base_out.meets_sample_floor
-                and hyp_out.meets_sample_floor
-            ):
-                disagreements_with_m5 += 1
 
-    valid_rate = (valid_signals / total) if total > 0 else 0.0
+        if adv.hypothetical_selected is not None:
+            disagreement_pairs.append((sample, adv.hypothetical_selected))
+
+    (
+        disagreements,
+        disagreements_with_m5,
+        mean_cost_red,
+        mean_lat_imp,
+        mean_succ,
+        mean_tool,
+        mean_retry,
+        outcome_evidence_present,
+        outcome_non_reg_and_improved,
+    ) = _compute_outcome_deltas(disagreement_pairs, outcomes=outcome_map)
+
+    outcome_non_regression = (
+        outcome_evidence_present
+        and (mean_succ is None or mean_succ >= 0.0)
+        and (mean_tool is None or mean_tool >= 0.0)
+        and (mean_retry is None or mean_retry <= 0.0)
+    )
+    outcome_improved = (
+        (mean_succ is not None and mean_succ >= MIN_QUALITY_GAIN_PP)
+        or (mean_tool is not None and mean_tool >= MIN_QUALITY_GAIN_PP)
+        or (mean_lat_imp is not None and mean_lat_imp >= MIN_LATENCY_IMPROVEMENT)
+        or (mean_cost_red is not None and mean_cost_red >= MIN_COST_REDUCTION)
+    )
+
+    valid_rate = (valid_signals / eligible_calls) if eligible_calls > 0 else 0.0
     agentic = workload_counts["agentic_tool"]
     non_tool = workload_counts["non_tool_chat"]
 
@@ -504,8 +652,13 @@ def evaluate_promotion_criteria(
     if non_tool < MIN_NON_TOOL_DECISIONS:
         unmet.append(f"coverage: {non_tool} < {MIN_NON_TOOL_DECISIONS} non-tool chat decisions")
 
-    if total == 0 or valid_rate < MIN_VALID_SIGNAL_RATE:
-        unmet.append(f"health: valid_signal_rate {valid_rate:.3f} < {MIN_VALID_SIGNAL_RATE:.2f}")
+    if eligible_calls == 0 or valid_rate < MIN_VALID_SIGNAL_RATE:
+        unmet.append(
+            f"health: valid_signal_rate {valid_rate:.3f} < {MIN_VALID_SIGNAL_RATE:.2f} "
+            f"over {eligible_calls} eligible calls"
+        )
+    if missing_skip_reason > 0:
+        unmet.append(f"health: missing_skip_reason_count={missing_skip_reason} > 0")
     if user_failure_count > 0:
         unmet.append(f"health: user_failure_count={user_failure_count} > 0")
     if non_free_tier > 0:
@@ -518,6 +671,15 @@ def evaluate_promotion_criteria(
             f"outcome: {disagreements_with_m5} < {MIN_DISAGREEMENTS_WITH_M5} "
             "disagreements meeting M5 sample floors"
         )
+    elif not outcome_evidence_present:
+        unmet.append("outcome: no M5 outcome metrics available for disagreements")
+    elif not outcome_non_regression:
+        unmet.append("outcome: regression detected in success rate, tool validity, or retry rate")
+    elif not outcome_improved:
+        unmet.append("outcome: no primary improvement threshold met on M5-covered disagreements")
+
+    if not privacy_and_docs_reviewed:
+        unmet.append("privacy/docs: criterion 4 review not confirmed")
 
     coverage_met = (
         total >= MIN_DECISIONS
@@ -526,22 +688,30 @@ def evaluate_promotion_criteria(
         and non_tool >= MIN_NON_TOOL_DECISIONS
     )
     health_met = (
-        total > 0
+        eligible_calls > 0
         and valid_rate >= MIN_VALID_SIGNAL_RATE
+        and missing_skip_reason == 0
         and user_failure_count == 0
         and non_free_tier == 0
         and not quota_breached
     )
-    outcome_met = disagreements_with_m5 >= MIN_DISAGREEMENTS_WITH_M5
+    outcome_met = (
+        disagreements_with_m5 >= MIN_DISAGREEMENTS_WITH_M5 and outcome_non_reg_and_improved
+    )
+    criteria_1_to_3_met = coverage_met and health_met and outcome_met
 
     return PromotionCriteriaReport(
         total_decisions=total,
+        eligible_decision_calls=eligible_calls,
+        non_shadow_skipped_count=non_shadow_skipped,
         calendar_days=round(calendar_days, 4),
         agentic_decisions=agentic,
         non_tool_decisions=non_tool,
+        workload_source=_detect_workload_source(multi_candidate),
         valid_signal_count=valid_signals,
         valid_signal_rate=round(valid_rate, 6),
         cache_hit_count=cache_hits,
+        missing_skip_reason_count=missing_skip_reason,
         skip_reason_counts=dict(sorted(skip_counts.items())),
         model_used_counts=dict(sorted(model_used_counts.items())),
         quota_fallback_used_count=fallback_used,
@@ -550,11 +720,24 @@ def evaluate_promotion_criteria(
         quota_breached=quota_breached,
         disagreement_count=disagreements,
         disagreement_with_m5_count=disagreements_with_m5,
+        outcome_mean_cost_reduction=(
+            round(mean_cost_red, 6) if mean_cost_red is not None else None
+        ),
+        outcome_mean_latency_improvement=(
+            round(mean_lat_imp, 6) if mean_lat_imp is not None else None
+        ),
+        outcome_success_rate_delta=round(mean_succ, 6) if mean_succ is not None else None,
+        outcome_tool_validity_delta=round(mean_tool, 6) if mean_tool is not None else None,
+        outcome_retry_rate_delta=round(mean_retry, 6) if mean_retry is not None else None,
+        outcome_non_regression=outcome_non_regression,
+        outcome_improved=outcome_improved,
         coverage_met=coverage_met,
         health_and_zero_cost_met=health_met,
         outcome_met=outcome_met,
+        privacy_and_docs_reviewed=privacy_and_docs_reviewed,
+        criteria_1_to_3_met=criteria_1_to_3_met,
         unmet_criteria=tuple(unmet),
-        all_met=coverage_met and health_met and outcome_met,
+        all_met=criteria_1_to_3_met and privacy_and_docs_reviewed,
     )
 
 
@@ -589,7 +772,7 @@ def replay_candidate_setting(
     )
     by_workload: dict[str, WorkloadMetrics] = {}
     for wl in ("agentic_tool", "non_tool_chat", "other"):
-        wl_pairs = [(s, m) for s, m in pairs if classify_workload(s.advisory) == wl]
+        wl_pairs = [(s, m) for s, m in pairs if classify_sample_workload(s) == wl]
         if wl_pairs:
             by_workload[wl] = _compute_slice_metrics(
                 wl,
@@ -615,19 +798,32 @@ def calibrate_shadow_samples(
     *,
     outcomes: Mapping[str, ObservedModelOutcome] | None = None,
 ) -> CalibrationReport:
-    """Run spec §12.1 offline grid calibration and pick the smallest qualifying setting."""
+    """Run spec §12.1 offline grid calibration and pick the smallest qualifying setting.
+
+    Never claims ``qualifying_candidate_found`` unless:
+    - M5 outcome evidence backs the disagreement guardrails (not vacuous), AND
+    - a separate chronological validation split is used and also qualifies.
+    """
     cfg = config or CalibrationConfig()
-    ordered = sorted(samples, key=lambda s: _ensure_utc(s.recorded_at))
+    shadow_samples = [s for s in samples if s.advisory.mode == "shadow"]
+    non_shadow_skipped = len(samples) - len(shadow_samples)
+    ordered = sorted(shadow_samples, key=lambda s: _ensure_utc(s.recorded_at))
     limitations: list[str] = [CALIBRATION_LIMITATION]
+    if non_shadow_skipped > 0:
+        limitations.append(
+            f"Excluded {non_shadow_skipped} non-shadow record(s) whose advisory.mode != 'shadow'."
+        )
 
     if not ordered:
         return CalibrationReport(
             selection_policy=cfg.selection_policy,
             primary_outcome=cfg.primary_outcome,
             total_samples=0,
+            non_shadow_skipped_count=non_shadow_skipped,
             calibration_samples=0,
             validation_samples=0,
             validation_split_used=False,
+            workload_source="none",
             grid_results=(),
             selected_magnitude=None,
             selected_near_tie_margin=None,
@@ -651,7 +847,8 @@ def calibrate_shadow_samples(
         val_samples = []
         use_val = False
         limitations.append(
-            "Validation split was not used because sample count was below the split minimum."
+            "Validation split was not used because sample count was below the split minimum "
+            "or validation_split_ratio was 0; in-sample matches cannot justify promotion."
         )
 
     margins = (
@@ -686,33 +883,77 @@ def calibrate_shadow_samples(
                 cal_res = cal_res.model_copy(update={"validation_qualifies": val_ok})
             results.append(cal_res)
 
-    qualifying = [
-        r for r in results if r.qualifies and (not use_val or r.validation_qualifies is True)
-    ]
-    if not qualifying:
+    in_sample_qualifying = [r for r in results if r.qualifies]
+    if not in_sample_qualifying:
         return CalibrationReport(
             selection_policy=cfg.selection_policy,
             primary_outcome=cfg.primary_outcome,
             total_samples=len(ordered),
+            non_shadow_skipped_count=non_shadow_skipped,
             calibration_samples=len(cal_samples),
             validation_samples=len(val_samples),
             validation_split_used=use_val,
+            workload_source=_detect_workload_source(ordered),
             grid_results=tuple(results),
             selected_magnitude=None,
             selected_near_tie_margin=None,
             recommendation="stay_shadow",
-            reason="No value in the pre-declared grid met both the objective and guardrails.",
+            reason=(
+                "No value in the pre-declared grid met the objective and M5 outcome guardrails."
+            ),
             limitations=tuple(limitations),
         )
 
-    chosen = min(qualifying, key=lambda r: (r.max_weight_adjustment, r.near_tie_margin))
+    if not use_val:
+        return CalibrationReport(
+            selection_policy=cfg.selection_policy,
+            primary_outcome=cfg.primary_outcome,
+            total_samples=len(ordered),
+            non_shadow_skipped_count=non_shadow_skipped,
+            calibration_samples=len(cal_samples),
+            validation_samples=0,
+            validation_split_used=False,
+            workload_source=_detect_workload_source(ordered),
+            grid_results=tuple(results),
+            selected_magnitude=None,
+            selected_near_tie_margin=None,
+            recommendation="insufficient_evidence",
+            reason=(
+                "In-sample grid points met the objective and guardrails, but no separate "
+                "validation split was used (spec §12.1 item 3)."
+            ),
+            limitations=tuple(limitations),
+        )
+
+    validated = [r for r in in_sample_qualifying if r.validation_qualifies is True]
+    if not validated:
+        return CalibrationReport(
+            selection_policy=cfg.selection_policy,
+            primary_outcome=cfg.primary_outcome,
+            total_samples=len(ordered),
+            non_shadow_skipped_count=non_shadow_skipped,
+            calibration_samples=len(cal_samples),
+            validation_samples=len(val_samples),
+            validation_split_used=True,
+            workload_source=_detect_workload_source(ordered),
+            grid_results=tuple(results),
+            selected_magnitude=None,
+            selected_near_tie_margin=None,
+            recommendation="stay_shadow",
+            reason="No calibration-qualifying value also qualified on the validation split.",
+            limitations=tuple(limitations),
+        )
+
+    chosen = min(validated, key=lambda r: (r.max_weight_adjustment, r.near_tie_margin))
     return CalibrationReport(
         selection_policy=cfg.selection_policy,
         primary_outcome=cfg.primary_outcome,
         total_samples=len(ordered),
+        non_shadow_skipped_count=non_shadow_skipped,
         calibration_samples=len(cal_samples),
         validation_samples=len(val_samples),
-        validation_split_used=use_val,
+        validation_split_used=True,
+        workload_source=_detect_workload_source(ordered),
         grid_results=tuple(results),
         selected_magnitude=chosen.max_weight_adjustment,
         selected_near_tie_margin=(
@@ -720,7 +961,8 @@ def calibrate_shadow_samples(
         ),
         recommendation="qualifying_candidate_found",
         reason=(
-            f"Smallest qualifying setting: max_weight_adjustment={chosen.max_weight_adjustment}"
+            f"Smallest validated qualifying setting: "
+            f"max_weight_adjustment={chosen.max_weight_adjustment}"
             + (
                 f", near_tie_margin={chosen.near_tie_margin}"
                 if cfg.selection_policy == "quality_first"
@@ -733,11 +975,21 @@ def calibrate_shadow_samples(
 
 
 def _sample_from_routing_log(raw: Mapping[str, Any]) -> ShadowDecisionSample | None:
-    """Parse a full ``JsonFormatter`` ``routing_decision`` record if advisory data exists."""
+    """Parse a full ``JsonFormatter`` ``routing_decision`` record if shadow advisory data exists.
+
+    Rejects unknown top-level fields (preventing content-bearing log lines from
+    being accepted) and rejects non-shadow records (``advisory.mode != "shadow"``)
+    because active-mode logs carry adjusted weights and scores rather than
+    baseline scoring inputs.
+    """
+    if not set(raw.keys()).issubset(_ALLOWED_ROUTING_LOG_KEYS):
+        return None
     advisory_raw = raw.get("advisory")
     if advisory_raw is None:
         return None
     advisory = AdvisoryDecisionRecord.model_validate(advisory_raw)
+    if advisory.mode != "shadow":
+        return None
     cost_by_model = {adj.model: adj.cost_prior for adj in advisory.score_adjustments}
     weights = RoutingWeights.model_validate(raw["weights"])
     candidates_raw = raw["candidates"]
@@ -768,9 +1020,9 @@ def _sample_from_routing_log(raw: Mapping[str, Any]) -> ShadowDecisionSample | N
 def load_shadow_samples_jsonl(path: Path) -> tuple[list[ShadowDecisionSample], int]:
     """Load content-free shadow samples from a JSONL file.
 
-    Returns ``(samples, skipped_rows)``. Malformed lines or records carrying
-    unexpected content fields fail validation and are counted without logging
-    their raw text.
+    Returns ``(samples, skipped_rows)``. Malformed lines, non-shadow records,
+    and records carrying unexpected content fields fail validation and are
+    counted without logging their raw text.
     """
     samples: list[ShadowDecisionSample] = []
     skipped = 0
@@ -786,7 +1038,11 @@ def load_shadow_samples_jsonl(path: Path) -> tuple[list[ShadowDecisionSample], i
                     continue
                 if "candidates" in raw and "weights" in raw and "advisory" in raw:
                     if "recorded_at" in raw:
-                        samples.append(ShadowDecisionSample.model_validate(raw))
+                        sample = ShadowDecisionSample.model_validate(raw)
+                        if sample.advisory.mode != "shadow":
+                            skipped += 1
+                        else:
+                            samples.append(sample)
                     else:
                         parsed = _sample_from_routing_log(raw)
                         if parsed is not None:
@@ -800,13 +1056,49 @@ def load_shadow_samples_jsonl(path: Path) -> tuple[list[ShadowDecisionSample], i
     return samples, skipped
 
 
+def load_outcomes_json(path: Path) -> dict[str, ObservedModelOutcome]:
+    """Load a JSON object mapping model id to :class:`ObservedModelOutcome`."""
+    raw: Any = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("outcomes JSON must be a mapping of model id to outcome object")
+    outcomes: dict[str, ObservedModelOutcome] = {}
+    for model_id, entry in raw.items():
+        if isinstance(entry, dict) and "model" not in entry:
+            entry = {**entry, "model": str(model_id)}
+        outcomes[str(model_id)] = ObservedModelOutcome.model_validate(entry)
+    return outcomes
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Read-only CLI entry point for offline shadow evaluation and calibration."""
     parser = argparse.ArgumentParser(
         description="Offline shadow-evaluation and calibration replay (M8, spec §§12-12.1)."
     )
     parser.add_argument(
-        "--logs", type=Path, required=True, help="JSONL file of routing_decision logs."
+        "--logs", type=Path, required=True, help="JSONL file of shadow routing_decision logs."
+    )
+    parser.add_argument(
+        "--outcomes",
+        type=Path,
+        default=None,
+        help="Optional JSON file mapping model id to ObservedModelOutcome.",
+    )
+    parser.add_argument(
+        "--user-failures",
+        type=int,
+        default=None,
+        help="Observed count of user-request failures attributable to the advisory stage.",
+    )
+    parser.add_argument(
+        "--quota-breached",
+        choices=("true", "false"),
+        default=None,
+        help="Whether any advisory quota dimension breached its verified free-tier limit.",
+    )
+    parser.add_argument(
+        "--privacy-docs-reviewed",
+        action="store_true",
+        help="Confirm criterion 4 manual privacy and documentation review.",
     )
     parser.add_argument(
         "--policy",
@@ -822,16 +1114,52 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not args.logs.is_file():
         print(f"error: log file not found: {args.logs}", file=sys.stderr)
         return 2
+
     samples, skipped = load_shadow_samples_jsonl(args.logs)
-    promotion = evaluate_promotion_criteria(samples)
+    missing_inputs: list[str] = []
+    outcomes: dict[str, ObservedModelOutcome] | None = None
+    if args.outcomes is not None:
+        if not args.outcomes.is_file():
+            print(f"error: outcomes file not found: {args.outcomes}", file=sys.stderr)
+            return 2
+        outcomes = load_outcomes_json(args.outcomes)
+    else:
+        missing_inputs.append("--outcomes")
+    if args.user_failures is None:
+        missing_inputs.append("--user-failures")
+    if args.quota_breached is None:
+        missing_inputs.append("--quota-breached")
+
+    if missing_inputs:
+        payload: dict[str, Any] = {
+            "status": "insufficient_evidence",
+            "reason": (
+                "Cannot evaluate promotion criteria without explicit operator evidence inputs."
+            ),
+            "missing_inputs": missing_inputs,
+            "skipped_rows": skipped,
+            "loaded_shadow_samples": len(samples),
+        }
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    promotion = evaluate_promotion_criteria(
+        samples,
+        outcomes=outcomes,
+        user_failure_count=args.user_failures,
+        quota_breached=(args.quota_breached == "true"),
+        privacy_and_docs_reviewed=args.privacy_docs_reviewed,
+    )
     calibration = calibrate_shadow_samples(
         samples,
         CalibrationConfig(
             selection_policy=args.policy,
             primary_outcome=args.primary_outcome,
         ),
+        outcomes=outcomes,
     )
     payload = {
+        "status": "evaluated",
         "skipped_rows": skipped,
         "promotion": promotion.model_dump(mode="json"),
         "calibration": calibration.model_dump(mode="json"),
