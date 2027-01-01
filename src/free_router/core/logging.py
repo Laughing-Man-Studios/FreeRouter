@@ -49,6 +49,8 @@ _ALLOWED_EXTRA_FIELDS = (
     "excluded",
     # M5 Batch 2 adaptive scoring metadata (spec §9, T102)
     "estimates",
+    # M8 Batch 3 bounded advisory explainability record (spec §10, T147)
+    "advisory",
 )
 """Operational telemetry fields permitted in a log record (CONSTITUTION 9.1)."""
 

@@ -497,5 +497,6 @@ def test_operational_formatter_allowlist_matches_expected() -> None:
         "candidates",
         "excluded",
         "estimates",
+        "advisory",
     )
     assert issubclass(JsonFormatter, logging.Formatter)

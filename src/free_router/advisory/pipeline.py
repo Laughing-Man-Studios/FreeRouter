@@ -96,6 +96,11 @@ class AdvisoryInputPipeline:
         """Process-local bounded signal cache."""
         return self._cache
 
+    @property
+    def config(self) -> AdvisoryConfig:
+        """Validated advisory configuration backing this pipeline."""
+        return self._config
+
     async def evaluate(
         self,
         *,

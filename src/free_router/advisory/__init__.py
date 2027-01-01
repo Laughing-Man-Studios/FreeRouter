@@ -38,6 +38,16 @@ from free_router.advisory.resource import (
     advisory_bucket_key,
     advisory_shared_bucket_key,
 )
+from free_router.advisory.scoring import (
+    AdvisoryDecisionRecord,
+    AdvisoryQuestionRecord,
+    AdvisoryScoreAdjustment,
+    AdvisoryScoringResult,
+    AdvisoryWeightAdjustments,
+    apply_advisory_scoring,
+    compute_v1_weight_adjustments,
+    cost_component,
+)
 from free_router.advisory.types import (
     AdvisorySkipReason,
     DecisionAuthError,
@@ -58,11 +68,16 @@ from free_router.advisory.types import (
 
 __all__ = [
     "AdvisoryCircuitBreaker",
+    "AdvisoryDecisionRecord",
     "AdvisoryInputPipeline",
     "AdvisoryKeyPool",
+    "AdvisoryQuestionRecord",
+    "AdvisoryScoreAdjustment",
+    "AdvisoryScoringResult",
     "AdvisorySignalCache",
     "AdvisorySkipReason",
     "AdvisoryUtilityResource",
+    "AdvisoryWeightAdjustments",
     "CLIENT_ID_HEADER",
     "CachedSignalEntry",
     "ClientPolicyResult",
@@ -91,9 +106,12 @@ __all__ = [
     "UtilityCallResult",
     "advisory_bucket_key",
     "advisory_shared_bucket_key",
+    "apply_advisory_scoring",
     "build_excerpt",
     "check_client_policy",
     "compute_cache_key",
+    "compute_v1_weight_adjustments",
+    "cost_component",
     "extract_minimized_input",
     "resolve_client_id",
     "select_excerpt_source",
