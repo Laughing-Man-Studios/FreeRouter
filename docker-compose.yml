@@ -52,6 +52,13 @@ services:
       - ROUTER_KEY_RING_FILE
       # Audit retention window. Defaults to 90 when the variable is omitted.
       - ROUTER_AUDIT_RETENTION_DAYS=${ROUTER_AUDIT_RETENTION_DAYS:-90}
+      # Optional M8 decision-model advisory credentials (disabled by default).
+      # Passed through only when present in the environment; never required
+      # unless config.yaml declares an `advisory:` block. Use a dedicated
+      # no-billing project key, never GOOGLE_KEY_PRIMARY. See
+      # docs/M8_ADVISORY_ROUTING_AND_PRIVACY.md.
+      - ROUTER_ADVISORY_GOOGLE_KEY_PRIMARY
+      - ROUTER_ADVISORY_GOOGLE_KEY_SECONDARY
       # Opt-in debug payload logging (T038). Unset disables it, and the
       # operational log stream is then byte-for-byte what it was before.
       #

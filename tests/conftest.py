@@ -42,6 +42,9 @@ so a developer shell with real credentials cannot influence a result."""
 ROUTER_KEY_RING_PREFIX = "ROUTER_KEY_RING_"
 """Prefix for runtime key-ring variables; every ``ROUTER_KEY_RING_*`` is cleared."""
 
+ROUTER_ADVISORY_PREFIX = "ROUTER_ADVISORY_"
+"""Prefix for dedicated advisory credential variables; every ``ROUTER_ADVISORY_*`` is cleared."""
+
 
 def capabilities_yaml(
     *,
@@ -135,7 +138,11 @@ MINIMAL_CONFIG = (
 def workdir(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     """An empty working directory, with configuration variables cleared."""
     for name in list(os.environ):
-        if name in MANAGED_ENV_VARS or name.startswith(ROUTER_KEY_RING_PREFIX):
+        if (
+            name in MANAGED_ENV_VARS
+            or name.startswith(ROUTER_KEY_RING_PREFIX)
+            or name.startswith(ROUTER_ADVISORY_PREFIX)
+        ):
             monkeypatch.delenv(name, raising=False)
     path = tmp_path / "work"
     path.mkdir()

@@ -151,3 +151,140 @@ case-sensitively** against `advisory.disabled_clients`:
 Exploratory rubric-style scoring of model responses is **out of scope** for M8.
 If added in a future milestone, it must remain off by default, quota-guarded, and
 subject to these same privacy controls.
+
+## Setup and deployment (optional)
+
+No new database table or Alembic migration is required for M8. Advisory quota
+windows reuse the existing `quota_windows` table under the reserved internal
+namespace `("advisory", "<provider>:<model>")`, disjoint from chat quota rows.
+
+1. **Create a dedicated no-billing Google project** and issue a dedicated API key
+   separate from chat keys. This is the primary `$0` guarantee.
+2. **Export the derived environment variable** (never commit keys to `.env` or
+   `config.yaml`):
+
+   ```bash
+   export ROUTER_ADVISORY_GOOGLE_KEY_PRIMARY=<your-dedicated-no-billing-key>
+   ```
+
+   `.env.example` documents the optional variable names, and
+   `docker-compose.yml` passes `ROUTER_ADVISORY_GOOGLE_KEY_PRIMARY` and
+   `ROUTER_ADVISORY_GOOGLE_KEY_SECONDARY` through only when present in the host
+   environment so default deployments remain credential-free.
+3. **Add an optional `advisory` block to `config.yaml`** (the shipped
+   `config.yaml` omits it completely). Under the default `cheapest_adequate`
+   policy, `routing.weights.cost` and per-model `routing.cost` must be positive:
+
+   ```yaml
+   advisory:
+     provider: "google"
+     model: "gemini-decision-2"
+     mode: "shadow"
+     selection_policy: "cheapest_adequate"
+     key_aliases: ["primary"]
+     quota:
+       - resource: "requests"
+         limit: 200
+         window_seconds: 60
+         reset: "rolling"
+         provenance: "published"
+       - resource: "tokens"
+         limit: 50000
+         window_seconds: 60
+         reset: "rolling"
+         provenance: "published"
+       - resource: "requests"
+         limit: 10000
+         window_seconds: 86400
+         reset: "fixed"
+         provenance: "published"
+     # Fallback remains disabled by default because Google's documentation does
+     # not definitively confirm whether Decision 2 and Decision 1 share a
+     # single per-project bucket (tasks.md T136).
+     # fallback_model: "gemini-decision-1"
+     # fallback_quota: [...]
+     question_set:
+       version: "v1"
+       questions:
+         - id: "task_type"
+           prompt: "Classify the task type."
+           options: ["coding", "agentic_tool_use", "chat_summarization", "extraction", "other"]
+         - id: "difficulty"
+           prompt: "Rate the task difficulty from 1 (simple) to 5 (very hard)."
+           options: ["1", "2", "3", "4", "5"]
+         - id: "deep_reasoning_needed"
+           prompt: "Does this task require deep reasoning?"
+           options: ["no", "yes"]
+     max_input_chars: 2000
+     max_system_chars: 400
+     cache_ttl_seconds: 300
+     cache_max_entries: 512
+     timeout_seconds: 1.0
+     max_weight_adjustment: 0.2
+     near_tie_margin: 0.02
+     disabled_clients: []
+   ```
+
+## Offline calibration and shadow evaluation
+
+To evaluate recorded `routing_decision` JSONL logs offline with zero outbound
+calls, no database writes, and no log-schema changes:
+
+```bash
+uv run python -m free_router.advisory.calibration \
+  --logs path/to/routing_decisions.jsonl \
+  --outcomes path/to/outcomes.json \
+  --user-failures 0 \
+  --quota-breached false \
+  --policy cheapest_adequate \
+  --primary-outcome cost_reduction
+```
+
+Pass `--privacy-docs-reviewed` only after completing the manual criterion 4
+privacy and documentation review. `outcomes.json` maps each model identifier to
+an `ObservedModelOutcome` object:
+
+```json
+{
+  "google/gemini-3.5-flash-lite": {
+    "success_rate": 0.96,
+    "tool_success_rate": 0.95,
+    "mean_latency_ms": 900.0,
+    "retry_rate": 0.02,
+    "outcome_samples": 40,
+    "tool_samples": 20,
+    "latency_samples": 40,
+    "meets_sample_floor": true
+  }
+}
+```
+
+If `--outcomes`, `--user-failures`, or `--quota-breached` is omitted, the CLI
+emits `status: "insufficient_evidence"` with `missing_inputs` rather than
+defaulting health or quota fields to zero/false.
+
+The replay evaluates the pre-declared `spec.md` §12.1 grid
+(`max_weight_adjustment` in `{0.0, 0.1, 0.2, 0.3, 0.4, 0.5}`, and under
+`quality_first` `near_tie_margin` in `{0.0, 0.02, 0.05}`), reuses
+`compute_v1_weight_adjustments` and `cost_component` directly, and emits one of
+three recommendation outcomes: `qualifying_candidate_found` (validated on a
+separate chronological split with M5 outcome guardrails),
+`insufficient_evidence` (in-sample match without a validation split), or
+`stay_shadow`.
+
+## Evaluation outcome and promotion decision (T149 / T150)
+
+Recorded on `2027-01-01` against the local repository state:
+
+- `data/router.db` counts: `telemetry_observations = 0`, `request_logs = 0`,
+  `quota_windows = 0`.
+- Shipped `config.yaml` omits `advisory`; no exported shadow JSONL log files
+  exist in the repository or `data/`.
+- **Criteria 1–4 of `spec.md` §12 are unmet.** No live shadow sample, outcome
+  disagreement sample, or calibration replay corpus is available.
+- **Decision:** Keep `mode: shadow` (default), keep
+  `selection_policy: cheapest_adequate` (default), retain default
+  `max_weight_adjustment: 0.2` and `near_tie_margin: 0.02`, and keep the shipped
+  `config.yaml` without an `advisory` block. **No promotion or calibrated value
+  is claimed.** Synthetic fixture tests in `tests/test_advisory_calibration.py`
+  verify the replay tooling only and are not live promotion evidence.
