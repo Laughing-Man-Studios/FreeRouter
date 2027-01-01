@@ -64,6 +64,7 @@ def test_shipped_config_exists_and_is_valid() -> None:
     config = _shipped()
 
     assert config.models, "the shipped config declares no models"
+    assert config.advisory is None, "the shipped config must omit the advisory block by default"
     for model in config.models:
         assert model.provider and model.provider_id, f"{model.id} is incompletely declared"
 

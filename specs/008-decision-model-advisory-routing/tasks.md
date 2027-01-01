@@ -433,6 +433,27 @@ credential-free default are verified; all scenarios have test/evidence mapping;
 the milestone report distinguishes merged-to-`M8`, merged-to-`main`, and closed
 states without claiming a state that has not happened.
 
+**Batch 4 execution record (`2027-01-01`, branch `M8-Batch4-Verification`):**
+
+- **T149:** Added standalone offline replay/calibration module
+  `src/free_router/advisory/calibration.py` and fixture tests
+  `tests/test_advisory_calibration.py`. Local state (`data/router.db`: `0`
+  `telemetry_observations`, `0` `request_logs`, `0` `quota_windows`; no
+  `advisory` block in `config.yaml`; no exported shadow JSONL logs) does not
+  meet `spec.md` §12 criteria 1–4. Recorded honestly in
+  `docs/M8_ADVISORY_ROUTING_AND_PRIVACY.md` and `docs/M8_MILESTONE_REPORT.md`.
+- **T150:** Retained `mode: shadow` (active disabled),
+  `selection_policy: cheapest_adequate`, and default `max_weight_adjustment: 0.2`
+  / `near_tie_margin: 0.02`. No promotion or calibrated value claimed.
+- **T151:** Left shipped `config.yaml` without an `advisory` block; added
+  optional `ROUTER_ADVISORY_GOOGLE_KEY_*` docs/pass-through in `.env.example`
+  and `docker-compose.yml`; added `ROUTER_ADVISORY_` prefix scrubbing/checks in
+  `tests/conftest.py`, `Makefile` (`test-hermetic`), and
+  `.github/workflows/ci.yml`; expanded `docs/M8_ADVISORY_ROUTING_AND_PRIVACY.md`
+  with setup, lifecycle, calibration, and promotion sections.
+- **T152:** Scenario 1–16 traceability and separate integration states recorded
+  in `docs/M8_MILESTONE_REPORT.md`.
+
 ## Planned Exit-Criteria Mapping
 
 | M8 exit criterion | Spec/ADR | Planned tasks | Evidence to record |

@@ -102,6 +102,12 @@ jobs:
               leaked=1
             fi
           done
+          for name in $(compgen -e | grep '^ROUTER_ADVISORY_' || true); do
+            if [ -n "${!name:-}" ]; then
+              echo "::error::$name is set in CI; the test suite must not need one"
+              leaked=1
+            fi
+          done
           [ "$leaked" -eq 0 ] || exit 1
           echo "Confirmed: suite runs with no provider credential."
 
