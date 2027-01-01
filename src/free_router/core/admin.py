@@ -599,7 +599,7 @@ class AdminService:
         return {
             "revision": snap.revision,
             "enabled": True,
-            "weights": snap.config.routing.weights.model_dump(mode="json"),
+            "weights": snap.config.routing.weights.model_dump(mode="json", exclude_none=True),
             "latency_ceiling_ms": snap.config.routing.latency_ceiling_ms,
         }
 
@@ -1613,7 +1613,7 @@ class AdminService:
             rec = await self._upsert_policy_record(
                 resource_type=resource_type,
                 resource_key="default",
-                value=routing.model_dump(mode="json"),
+                value=routing.model_dump(mode="json", exclude_none=True),
                 action=action,
                 changed_fields=changed_fields,
                 expected_revision=expected_revision,

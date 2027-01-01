@@ -19,6 +19,7 @@ import contextvars
 import logging
 import os
 import re
+import unicodedata
 from collections.abc import Collection, Mapping
 from pathlib import Path
 from typing import Any, Literal
@@ -32,14 +33,16 @@ from pydantic import (
     Field,
     PrivateAttr,
     SecretStr,
+    SerializerFunctionWrapHandler,
     ValidationError,
     field_validator,
+    model_serializer,
     model_validator,
 )
 from pydantic.fields import FieldInfo
 from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
 
-from free_router.quota.dimensions import QuotaDimension
+from free_router.quota.dimensions import Provenance, QuotaDimension
 
 KEY_ALIAS_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
 """Aliases become environment-variable suffixes, so they are restricted.
@@ -103,6 +106,58 @@ def key_env_var(provider: str, alias: str) -> str:
     capability ADR-0002 exists to withhold.
     """
     return f"{provider.upper()}_KEY_{alias.upper()}"
+
+
+SUPPORTED_ADVISORY_PROVIDERS: frozenset[str] = frozenset({"google"})
+"""Decision-model providers supported by the isolated advisory utility resource."""
+
+QUESTION_SET_V1_CANONICAL: Mapping[str, frozenset[str]] = {
+    "task_type": frozenset(
+        {"coding", "agentic_tool_use", "chat_summarization", "extraction", "other"}
+    ),
+    "difficulty": frozenset({"1", "2", "3", "4", "5"}),
+    "deep_reasoning_needed": frozenset({"no", "yes"}),
+}
+"""Canonical v1 question identifiers and option vocabularies (spec §4)."""
+
+
+def advisory_key_env_var(provider: str, alias: str) -> str:
+    """The dedicated environment variable holding advisory key material.
+
+    **Derived from provider and alias, never taken from configuration.**
+    Distinct from :func:`key_env_var` so advisory credentials can never collide
+    with or fall back to chat provider keys (ADR-0017).
+    """
+    return f"ROUTER_ADVISORY_{provider.upper()}_KEY_{alias.upper()}"
+
+
+def validate_key_aliases(value: list[str]) -> list[str]:
+    """Require aliases to be well-formed, present, and unique.
+
+    Shared by :class:`ModelConfig` and :class:`AdvisoryConfig`.
+    """
+    if not value:
+        raise ValueError(
+            "key_aliases must not be empty. Omit the field entirely for the "
+            f"default single key ('{DEFAULT_KEY_ALIASES[0]}')."
+        )
+    seen: set[str] = set()
+    for alias in value:
+        if not KEY_ALIAS_PATTERN.match(alias):
+            raise ValueError(
+                f"key alias '{alias}' must start with a letter and contain only "
+                "letters, digits and underscores. Aliases become environment "
+                "variable suffixes and appear in log lines, so an alias shaped "
+                "like anything else is refused."
+            )
+        lowered = alias.lower()
+        if lowered in seen:
+            raise ValueError(
+                f"duplicate key alias '{alias}'. Aliases must be unique within a "
+                "model, since the alias is the only key identifier in a log."
+            )
+        seen.add(lowered)
+    return value
 
 
 DEFAULT_CONFIG_FILENAME = "config.yaml"
@@ -207,12 +262,13 @@ class RoutingWeights(BaseModel):
     quality: float = Field(default=0.60, ge=0, allow_inf_nan=False)
     tool_support: float = Field(default=0.30, ge=0, allow_inf_nan=False)
     latency: float = Field(default=0.10, ge=0, allow_inf_nan=False)
+    cost: float | None = Field(default=None, ge=0, allow_inf_nan=False)
 
     @model_validator(mode="before")
     @classmethod
     def _validate_weight_keys(cls, data: Any) -> Any:
         if isinstance(data, dict):
-            allowed = {"quality", "tool_support", "latency"}
+            allowed = {"quality", "tool_support", "latency", "cost"}
             for key in sorted(data.keys()):
                 if key in ("quota", "reliability"):
                     raise ValueError(
@@ -222,19 +278,27 @@ class RoutingWeights(BaseModel):
                 if key not in allowed:
                     raise ValueError(
                         f"unknown weight key '{key}'. Supported weights are: "
-                        "quality, tool_support, latency."
+                        "quality, tool_support, latency, cost."
                     )
         return data
 
     @model_validator(mode="after")
     def _validate_total_weight(self) -> RoutingWeights:
-        total = self.quality + self.tool_support + self.latency
-        if total <= 0:
+        baseline_total = self.quality + self.tool_support + self.latency
+        if baseline_total <= 0:
             raise ValueError(
-                f"total weight must be greater than zero, found {total}. "
-                "At least one weight dimension must be positive (spec §2, §9)."
+                f"total weight must be greater than zero (baseline quality + tool_support + "
+                f"latency), found {baseline_total}. At least one baseline weight dimension must "
+                "be positive (spec §2, §9)."
             )
         return self
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_cost(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data: dict[str, Any] = handler(self)
+        if data.get("cost") is None:
+            data.pop("cost", None)
+        return data
 
 
 class RoutingConfig(BaseModel):
@@ -253,6 +317,14 @@ class RoutingPrior(BaseModel):
 
     quality: int = Field(ge=0, le=100)
     latency_ms: int = Field(gt=0)
+    cost: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_cost(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data: dict[str, Any] = handler(self)
+        if data.get("cost") is None:
+            data.pop("cost", None)
+        return data
 
 
 class Capabilities(BaseModel):
@@ -332,28 +404,7 @@ class ModelConfig(BaseModel):
         Raises:
             ValueError: On an empty list, a duplicate, or a malformed alias.
         """
-        if not value:
-            raise ValueError(
-                "key_aliases must not be empty. Omit the field entirely for the "
-                f"default single key ('{DEFAULT_KEY_ALIASES[0]}')."
-            )
-        seen: set[str] = set()
-        for alias in value:
-            if not KEY_ALIAS_PATTERN.match(alias):
-                raise ValueError(
-                    f"key alias '{alias}' must start with a letter and contain only "
-                    "letters, digits and underscores. Aliases become environment "
-                    "variable suffixes and appear in log lines, so an alias shaped "
-                    "like anything else is refused."
-                )
-            lowered = alias.lower()
-            if lowered in seen:
-                raise ValueError(
-                    f"duplicate key alias '{alias}'. Aliases must be unique within a "
-                    "model, since the alias is the only key identifier in a log."
-                )
-            seen.add(lowered)
-        return value
+        return validate_key_aliases(value)
 
     @model_validator(mode="after")
     def _validate_cap(self) -> ModelConfig:
@@ -407,6 +458,227 @@ class TelemetryConfig(BaseModel):
     reliability_floor: float = Field(default=0.5, ge=0.0, le=1.0, allow_inf_nan=False)
     retention_days: int = Field(default=30, ge=1)
     max_observations: int = Field(default=10_000, ge=1)
+
+
+def validate_question_options(options: list[str] | tuple[str, ...]) -> list[str]:
+    """Validate choice option keys against the Decisions API contract (T136).
+
+    Requires 2–255 unique non-empty strings up to 128 characters, with no
+    leading/trailing whitespace, control characters, or non-ASCII spaces.
+    """
+    if len(options) < 2 or len(options) > 255:
+        raise ValueError(f"choice question must declare 2 to 255 options, found {len(options)}.")
+    seen: set[str] = set()
+    validated: list[str] = []
+    for option in options:
+        if not isinstance(option, str) or not option:
+            raise ValueError("question options must be non-empty strings.")
+        if len(option) > 128:
+            raise ValueError(f"question option '{option[:16]}...' exceeds 128 characters.")
+        if option != option.strip():
+            raise ValueError(f"question option '{option}' must not have leading/trailing spaces.")
+        for ch in option:
+            if unicodedata.category(ch).startswith("C"):
+                raise ValueError(f"question option '{option}' must not contain control characters.")
+            if ch.isspace() and ch != " ":
+                raise ValueError(f"question option '{option}' must not contain non-ASCII spaces.")
+        if option in seen:
+            raise ValueError(f"duplicate question option '{option}'.")
+        seen.add(option)
+        validated.append(option)
+    return validated
+
+
+class QuestionDefinition(BaseModel):
+    """One closed-set question sent to the advisory decision model (spec §4)."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    id: str = Field(min_length=1, max_length=64)
+    prompt: str = Field(min_length=1, max_length=512)
+    options: list[str] = Field(min_length=2, max_length=255)
+
+    @field_validator("id")
+    @classmethod
+    def _validate_id(cls, value: str) -> str:
+        if not KEY_ALIAS_PATTERN.match(value):
+            raise ValueError(
+                f"question id '{value}' must start with a letter and contain only "
+                "letters, digits and underscores."
+            )
+        return value
+
+    @field_validator("prompt")
+    @classmethod
+    def _validate_prompt(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("question prompt must not be empty or whitespace.")
+        return stripped
+
+    @field_validator("options")
+    @classmethod
+    def _validate_options(cls, value: list[str]) -> list[str]:
+        return validate_question_options(value)
+
+
+class QuestionSet(BaseModel):
+    """Versioned set of questions evaluated in one advisory call (spec §4)."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    version: str = Field(min_length=1, max_length=64)
+    questions: list[QuestionDefinition] = Field(min_length=1, max_length=1000)
+
+    @field_validator("version")
+    @classmethod
+    def _validate_version(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("question_set.version must not be empty or whitespace.")
+        return stripped
+
+    @model_validator(mode="after")
+    def _validate_questions(self) -> QuestionSet:
+        seen_ids: set[str] = set()
+        by_id: dict[str, QuestionDefinition] = {}
+        for question in self.questions:
+            if question.id in seen_ids:
+                raise ValueError(f"duplicate question id '{question.id}' in question_set.")
+            seen_ids.add(question.id)
+            by_id[question.id] = question
+
+        if self.version == "v1":
+            for canonical_id, canonical_options in QUESTION_SET_V1_CANONICAL.items():
+                q = by_id.get(canonical_id)
+                if q is None:
+                    raise ValueError(
+                        f"question_set v1 requires canonical question '{canonical_id}'."
+                    )
+                actual_options = set(q.options)
+                if actual_options != canonical_options:
+                    raise ValueError(
+                        f"question_set v1 question '{canonical_id}' must declare options "
+                        f"{sorted(canonical_options)}, found {sorted(actual_options)}."
+                    )
+        return self
+
+
+def _reject_placeholder_quota(dimensions: list[QuotaDimension], field_name: str) -> None:
+    if not dimensions:
+        raise ValueError(f"advisory.{field_name} must not be empty.")
+    for dim in dimensions:
+        if dim.provenance is Provenance.PLACEHOLDER:
+            raise ValueError(
+                f"advisory.{field_name} must use 'published' or 'measured' provenance; "
+                "'placeholder' limits are rejected for the advisory resource (spec §3, ADR-0017)."
+            )
+
+
+class AdvisoryConfig(BaseModel):
+    """Optional decision-model advisory routing stage configuration (M8, spec §3)."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    provider: str
+    model: str
+    fallback_model: str | None = None
+    key_aliases: list[str] = Field(default_factory=lambda: list(DEFAULT_KEY_ALIASES))
+    mode: Literal["shadow", "active"] = "shadow"
+    selection_policy: Literal["cheapest_adequate", "quality_first"] = "cheapest_adequate"
+    quota: list[QuotaDimension] = Field(min_length=1)
+    fallback_quota: list[QuotaDimension] | None = None
+    question_set: QuestionSet
+    max_input_chars: int = Field(default=2000, gt=0)
+    max_system_chars: int = Field(default=400, ge=0)
+    cache_ttl_seconds: float = Field(default=300.0, gt=0, allow_inf_nan=False)
+    cache_max_entries: int = Field(default=512, ge=1)
+    timeout_seconds: float = Field(default=1.0, gt=0, allow_inf_nan=False)
+    max_weight_adjustment: float = Field(default=0.2, ge=0.0, le=0.5, allow_inf_nan=False)
+    near_tie_margin: float = Field(default=0.02, ge=0.0, le=1.0, allow_inf_nan=False)
+    breaker_failure_threshold: int = Field(default=3, ge=1)
+    breaker_cooldown_seconds: float = Field(default=30.0, gt=0, allow_inf_nan=False)
+    disabled_clients: list[str] = Field(default_factory=list)
+
+    @field_validator("provider")
+    @classmethod
+    def _validate_provider(cls, value: str) -> str:
+        if value not in SUPPORTED_ADVISORY_PROVIDERS:
+            supported = ", ".join(sorted(SUPPORTED_ADVISORY_PROVIDERS))
+            raise ValueError(
+                f"unsupported advisory provider '{value}'. Supported providers: {supported}."
+            )
+        return value
+
+    @field_validator("model")
+    @classmethod
+    def _validate_model(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("advisory.model must not be empty.")
+        return stripped
+
+    @field_validator("fallback_model")
+    @classmethod
+    def _validate_fallback_model(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("advisory.fallback_model must not be empty.")
+        return stripped
+
+    @field_validator("key_aliases")
+    @classmethod
+    def _validate_advisory_aliases(cls, value: list[str]) -> list[str]:
+        return validate_key_aliases(value)
+
+    @field_validator("disabled_clients")
+    @classmethod
+    def _validate_disabled_clients(cls, value: list[str]) -> list[str]:
+        seen: set[str] = set()
+        for client_id in value:
+            if not client_id or not client_id.strip():
+                raise ValueError("advisory.disabled_clients entries must be non-empty.")
+            if len(client_id) > 128:
+                raise ValueError("advisory.disabled_clients entry exceeds 128 characters.")
+            if client_id in seen:
+                raise ValueError(f"duplicate advisory.disabled_clients entry '{client_id}'.")
+            seen.add(client_id)
+        return value
+
+    @model_validator(mode="after")
+    def _validate_advisory_invariants(self) -> AdvisoryConfig:
+        cap = key_cap_for(self.provider)
+        if cap is not None and len(self.key_aliases) > cap:
+            raise ValueError(
+                f"advisory declares {len(self.key_aliases)} key aliases but provider "
+                f"'{self.provider}' permits at most {cap} (CONSTITUTION §6.1)."
+            )
+
+        _reject_placeholder_quota(self.quota, "quota")
+
+        has_model = self.fallback_model is not None
+        has_quota = self.fallback_quota is not None
+        if has_model != has_quota:
+            raise ValueError(
+                "advisory.fallback_model and advisory.fallback_quota must be configured together; "
+                "setting only one is invalid (spec §3)."
+            )
+        if self.fallback_model is not None and self.fallback_model == self.model:
+            raise ValueError(
+                f"advisory.fallback_model ('{self.fallback_model}') must differ from "
+                f"advisory.model ('{self.model}')."
+            )
+        if self.fallback_quota is not None:
+            _reject_placeholder_quota(self.fallback_quota, "fallback_quota")
+
+        if self.max_system_chars > self.max_input_chars:
+            raise ValueError(
+                f"advisory.max_system_chars ({self.max_system_chars}) must not exceed "
+                f"advisory.max_input_chars ({self.max_input_chars})."
+            )
+        return self
 
 
 class QuotaConfig(BaseModel):
@@ -593,6 +865,11 @@ class Config(BaseSettings):
 
     Presence enables collection; omission means exact M4 behaviour.
     """
+    advisory: AdvisoryConfig | None = None
+    """Optional decision-model advisory routing stage (M8, spec §3).
+
+    Presence enables the stage; omission keeps routing and credentials unchanged.
+    """
     owned_by: str = "free-router"
     """The deployment owner reported by ``GET /v1/models`` (clarification B5).
 
@@ -732,6 +1009,30 @@ class Config(BaseSettings):
                     )
                 slots[alias] = SecretStr(material)
             resolved[(entry.provider, entry.provider_id)] = slots
+        return resolved
+
+    def resolve_advisory_key_material(self) -> dict[str, SecretStr]:
+        """Resolve dedicated advisory credentials from derived env names only.
+
+        Returns an empty mapping when ``advisory`` is absent. Never consults
+        chat-provider environment variables, ``KeyManager`` or ``SecretStore``,
+        and never falls back between aliases (spec §3, ADR-0017).
+        """
+        if self.advisory is None:
+            return {}
+        dotenv_map = _read_dotenv_values()
+        resolved: dict[str, SecretStr] = {}
+        for alias in self.advisory.key_aliases:
+            variable = advisory_key_env_var(self.advisory.provider, alias)
+            material = os.environ.get(variable) or dotenv_map.get(variable)
+            if not material or not material.strip():
+                raise ConfigError(
+                    f"Advisory stage declares key alias '{alias}', but no non-empty "
+                    f"environment variable {variable} is set. Dedicated advisory "
+                    "credentials are environment-only and never reuse chat provider "
+                    "keys (spec §3, ADR-0017)."
+                )
+            resolved[alias] = SecretStr(material)
         return resolved
 
     _config_mtime: int = PrivateAttr(default=0)
@@ -879,6 +1180,53 @@ def _resolve_config_path(path: str | Path | None = None) -> Path:
     return Path(DEFAULT_CONFIG_FILENAME)
 
 
+def validate_advisory_cross_fields(config: Config, *, context: str = "configuration") -> None:
+    """Enforce cross-field advisory invariants for both startup and Admin snapshots."""
+    if config.advisory is None:
+        return
+
+    decision_ids = {(config.advisory.provider, config.advisory.model)}
+    if config.advisory.fallback_model is not None:
+        decision_ids.add((config.advisory.provider, config.advisory.fallback_model))
+    for model in config.models:
+        if (model.provider, model.provider_id) in decision_ids:
+            raise ConfigError(
+                f"{context}: chat model '{model.id}' collides with advisory decision model "
+                f"'{model.provider_id}'. Decision models must remain isolated from chat models "
+                "(spec §2, ADR-0017)."
+            )
+
+    if config.advisory.selection_policy == "cheapest_adequate":
+        if config.routing is None:
+            raise ConfigError(
+                f"{context}: advisory selection_policy 'cheapest_adequate' requires a 'routing' "
+                "block with positive weights.cost (spec §3)."
+            )
+        if config.routing.weights.cost is None or config.routing.weights.cost <= 0:
+            raise ConfigError(
+                f"{context}: advisory selection_policy 'cheapest_adequate' requires positive "
+                "routing.weights.cost (spec §3)."
+            )
+        missing_cost = [
+            m.id
+            for m in config.models
+            if m.routing is not None and (m.routing.cost is None or m.routing.cost <= 0)
+        ]
+        if missing_cost:
+            raise ConfigError(
+                f"{context}: advisory selection_policy 'cheapest_adequate' requires positive "
+                f"routing.cost on every eligible 'free' candidate; missing/invalid on: "
+                f"{', '.join(missing_cost)}."
+            )
+    elif config.advisory.selection_policy == "quality_first" and config.routing is not None:
+        w = config.routing.weights
+        if (w.quality + w.tool_support + w.latency) <= 0:
+            raise ConfigError(
+                f"{context}: advisory selection_policy 'quality_first' ignores weights.cost, "
+                "so at least one of quality, tool_support, or latency must be positive (spec §3)."
+            )
+
+
 def load_config(path: str | Path | None = None, *, resolve_keys: bool = True) -> Config:
     """Load and validate configuration, or raise :class:`ConfigError`.
 
@@ -927,8 +1275,12 @@ def load_config(path: str | Path | None = None, *, resolve_keys: bool = True) ->
                 ", ".join(unconfigured),
             )
 
+    validate_advisory_cross_fields(config, context=f"Configuration file '{resolved}'")
+
     if resolve_keys:
         config.resolve_key_material()
+        if config.advisory is not None:
+            config.resolve_advisory_key_material()
     return config
 
 

@@ -11,7 +11,13 @@ from typing import TYPE_CHECKING, Any
 import httpx
 from pydantic import BaseModel, ConfigDict, ValidationError
 
-from free_router.core.config import Config, ConfigError, ModelConfig, RoutingConfig
+from free_router.core.config import (
+    Config,
+    ConfigError,
+    ModelConfig,
+    RoutingConfig,
+    validate_advisory_cross_fields,
+)
 from free_router.core.dispatch import Dispatcher
 from free_router.keys.manager import KeyManager
 from free_router.providers.base import supported_providers
@@ -140,6 +146,8 @@ def build_effective_config(
             "Routing policy is configured, but no model declares routing priors. "
             "At least one model must configure 'routing' priors."
         )
+
+    validate_advisory_cross_fields(effective, context="Effective configuration")
 
     return effective, providers
 
