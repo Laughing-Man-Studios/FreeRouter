@@ -28,7 +28,11 @@ from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncEngine
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from free_router.advisory import AdvisoryUtilityResource, GoogleDecisionClient
+from free_router.advisory import (
+    AdvisoryInputPipeline,
+    AdvisoryUtilityResource,
+    GoogleDecisionClient,
+)
 from free_router.api.admin_auth import require_admin_auth
 from free_router.api.admin_routes import admin_router
 from free_router.api.health import health_router
@@ -225,17 +229,27 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.http_client = httpx.AsyncClient(timeout=http_client_timeout(app.state.config))
 
     app.state.advisory_resource = None
+    app.state.advisory_pipeline = None
     advisory_cfg = app.state.base_config.advisory
     if advisory_cfg is not None:
         advisory_credentials = await _startup_step(
             "config_invalid",
             lambda: _resolve_advisory_credentials(app.state.base_config),
         )
-        app.state.advisory_resource = AdvisoryUtilityResource(
+        advisory_resource = AdvisoryUtilityResource(
             config=advisory_cfg,
             credentials=advisory_credentials,
             client=GoogleDecisionClient(http_client=app.state.http_client),
+            # Fail-closed per the accepted T136 decision: whether Google's
+            # free-tier limits are shared across the primary/fallback models
+            # is not established, so the fallback model is never attempted
+            # until that quota scope is verified (spec §3).
             fallback_enabled=False,
+        )
+        app.state.advisory_resource = advisory_resource
+        app.state.advisory_pipeline = AdvisoryInputPipeline(
+            config=advisory_cfg,
+            resource=advisory_resource,
         )
 
     # Telemetry recorder: opt-in via config.telemetry presence (M5, spec §10).

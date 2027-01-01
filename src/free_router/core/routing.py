@@ -8,11 +8,19 @@ and producing an explainable RoutingDecision record before dispatch.
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from typing import Literal
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, SerializerFunctionWrapHandler, model_serializer
 
+from free_router.advisory.pipeline import AdvisoryInputPipeline
+from free_router.advisory.scoring import (
+    AdvisoryDecisionRecord,
+    AdvisoryQuestionRecord,
+    apply_advisory_scoring,
+)
+from free_router.advisory.types import AdvisorySkipReason
 from free_router.core.capabilities import (
     CapacityProbe,
     Mismatch,
@@ -21,7 +29,12 @@ from free_router.core.capabilities import (
     mismatch,
     resolve_target,
 )
-from free_router.core.config import Config, ModelConfig, RoutingConfig, RoutingWeights
+from free_router.core.config import (
+    Config,
+    ModelConfig,
+    RoutingConfig,
+    RoutingWeights,
+)
 from free_router.core.exceptions import (
     CapabilityUnsatisfiableError,
     ContextWindowExceededError,
@@ -42,6 +55,7 @@ __all__ = [
     "ModelScore",
     "RankedCandidate",
     "RoutingDecision",
+    "async_resolve_request",
     "rank_candidates",
     "resolve_request",
     "score_model",
@@ -120,7 +134,7 @@ class Exclusion(BaseModel):
 
 
 class RoutingDecision(BaseModel):
-    """Explainability record emitted for every auto-selection (spec §6, M5 spec §9)."""
+    """Explainability record emitted for every auto-selection (spec §6, M5 spec §9, M8 §10)."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -132,6 +146,14 @@ class RoutingDecision(BaseModel):
     estimates: EstimatePolicyRecord
     candidates: tuple[RankedCandidate, ...]
     excluded: tuple[Exclusion, ...]
+    advisory: AdvisoryDecisionRecord | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_advisory(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data: dict[str, Any] = handler(self)
+        if data.get("advisory") is None:
+            data.pop("advisory", None)
+        return data
 
 
 def score_model(
@@ -316,24 +338,23 @@ def _estimate_policy_record(config: Config) -> EstimatePolicyRecord:
     return EstimatePolicyRecord(enabled=False)
 
 
-def select_model(
+@dataclass(frozen=True, slots=True)
+class _BaselineEvaluation:
+    """Captured eligibility and baseline scoring state before any async advisory call."""
+
+    candidates_with_scores: list[tuple[int, ModelConfig, ModelScore]]
+    excluded: list[Exclusion]
+    baseline_ranked: list[tuple[int, ModelConfig, ModelScore]]
+
+
+def _filter_and_score_baseline(
     config: Config,
     requirements: RequestRequirements,
     *,
     capacity_probe: CapacityProbe | None = None,
     estimate_lookup: EstimateLookup | None = None,
-) -> tuple[Target, RoutingDecision]:
-    """Select the highest-scoring eligible model for a 'free' request.
-
-    Sweeps every model through:
-    1. Capability filter (mismatch check).
-    2. Capacity probe (Dispatcher._check_capacity).
-    3. Priors check (model.routing is not None).
-    4. Scoring and ranking survivors.
-
-    Raises:
-        RouterBaseError: Appropriate refusal if no candidates survive.
-    """
+) -> _BaselineEvaluation:
+    """Run deterministic eligibility filters and compute baseline M4/M5 scores."""
     if config.routing is None:
         available = ", ".join(m.id for m in config.models)
         raise UnsupportedModelError(
@@ -345,9 +366,6 @@ def select_model(
     candidates_with_scores: list[tuple[int, ModelConfig, ModelScore]] = []
 
     first_capability_error: RouterBaseError | None = None
-    # Only a capacity failure on a *scoreable* model explains why ``free``
-    # could not be served: a model without priors is not a candidate at any
-    # score, so its capacity is irrelevant to the decision (R10).
     first_scoreable_capacity_error: RouterBaseError | None = None
 
     for idx, model in enumerate(config.models):
@@ -413,7 +431,6 @@ def select_model(
         assert score is not None
         candidates_with_scores.append((idx, model, score))
 
-    # Handle case where no model survived.
     if not candidates_with_scores:
         considered = ", ".join(f"{e.model} ({e.reason})" for e in excluded)
         base_message = (
@@ -441,9 +458,25 @@ def select_model(
 
         raise CapabilityUnsatisfiableError(base_message, param="model")
 
-    # 5. Rank survivors
-    ranked = rank_candidates(candidates_with_scores)
-    winner_model, winner_score = ranked[0]
+    baseline_ranked = sorted(candidates_with_scores, key=lambda item: (-item[2].total, item[0]))
+    return _BaselineEvaluation(
+        candidates_with_scores=candidates_with_scores,
+        excluded=excluded,
+        baseline_ranked=baseline_ranked,
+    )
+
+
+def _finalize_decision(
+    config: Config,
+    ranked_items: Sequence[tuple[int, ModelConfig, ModelScore]],
+    excluded: Sequence[Exclusion],
+    *,
+    advisory_record: AdvisoryDecisionRecord | None = None,
+    effective_weights: RoutingWeights | None = None,
+) -> tuple[Target, RoutingDecision]:
+    """Assemble RankedCandidate, RoutingDecision and Target from scored survivors."""
+    assert config.routing is not None
+    _, winner_model, winner_score = ranked_items[0]
 
     ranked_candidates = tuple(
         RankedCandidate(
@@ -453,7 +486,7 @@ def select_model(
             components={k: round(v, 3) for k, v in s.components.items()},
             observed=_candidate_observed(m, s),
         )
-        for m, s in ranked
+        for _, m, s in ranked_items
     )
 
     decision = RoutingDecision(
@@ -461,10 +494,11 @@ def select_model(
         selected=winner_model.id,
         score=round(winner_score.total, 3),
         contributions={k: round(v, 3) for k, v in winner_score.contributions.items()},
-        weights=config.routing.weights,
+        weights=effective_weights if effective_weights is not None else config.routing.weights,
         estimates=_estimate_policy_record(config),
         candidates=ranked_candidates,
         excluded=tuple(excluded),
+        advisory=advisory_record,
     )
 
     target = Target(
@@ -475,6 +509,33 @@ def select_model(
         score=winner_score,
     )
     return target, decision
+
+
+def select_model(
+    config: Config,
+    requirements: RequestRequirements,
+    *,
+    capacity_probe: CapacityProbe | None = None,
+    estimate_lookup: EstimateLookup | None = None,
+) -> tuple[Target, RoutingDecision]:
+    """Select the highest-scoring eligible model for a 'free' request.
+
+    Sweeps every model through:
+    1. Capability filter (mismatch check).
+    2. Capacity probe (Dispatcher._check_capacity).
+    3. Priors check (model.routing is not None).
+    4. Scoring and ranking survivors.
+
+    Raises:
+        RouterBaseError: Appropriate refusal if no candidates survive.
+    """
+    baseline = _filter_and_score_baseline(
+        config,
+        requirements,
+        capacity_probe=capacity_probe,
+        estimate_lookup=estimate_lookup,
+    )
+    return _finalize_decision(config, baseline.baseline_ranked, baseline.excluded)
 
 
 def resolve_request(
@@ -511,4 +572,239 @@ def resolve_request(
         requirements,
         capacity_probe=capacity_probe,
         estimate_lookup=estimate_lookup,
+    )
+
+
+async def async_resolve_request(
+    config: Config,
+    requirements: RequestRequirements,
+    requested_model: str,
+    *,
+    capacity_probe: CapacityProbe | None = None,
+    estimate_lookup: EstimateLookup | None = None,
+    advisory_pipeline: AdvisoryInputPipeline | None = None,
+    messages: Sequence[Mapping[str, Any]] = (),
+    raw_client_id: str | None = None,
+) -> tuple[Target, RoutingDecision | None]:
+    """Async resolution helper supporting optional M8 bounded advisory scoring.
+
+    Captures eligible candidates, exclusions, and M5 observations before awaiting
+    the advisory pipeline so concurrent config publications cannot mutate an
+    in-flight decision. Invokes the advisory stage at most once and only when
+    ``requested_model == "free"``, ``advisory_pipeline`` is configured, and more
+    than one eligible candidate survives hard filtering.
+    """
+    if requested_model != FREE_MODEL_ID:
+        target = resolve_target(
+            config,
+            requirements,
+            requested_model,
+            capacity_probe=capacity_probe,
+        )
+        return target, None
+
+    if config.routing is None:
+        available = ", ".join(m.id for m in config.models)
+        raise UnsupportedModelError(
+            f"Model '{FREE_MODEL_ID}' is not available. Configured models: {available}.",
+            param="model",
+        )
+
+    baseline = _filter_and_score_baseline(
+        config,
+        requirements,
+        capacity_probe=capacity_probe,
+        estimate_lookup=estimate_lookup,
+    )
+
+    if advisory_pipeline is None:
+        return _finalize_decision(config, baseline.baseline_ranked, baseline.excluded)
+
+    adv_cfg = advisory_pipeline.config
+    baseline_winner = baseline.baseline_ranked[0][1].id
+
+    if len(baseline.baseline_ranked) <= 1:
+        skip_record = AdvisoryDecisionRecord(
+            mode=adv_cfg.mode,
+            status="skipped",
+            skip_reason=AdvisorySkipReason.SINGLE_CANDIDATE,
+            question_set_version=adv_cfg.question_set.version,
+            signals_applied=False,
+            baseline_selected=baseline_winner,
+            hypothetical_selected=baseline_winner,
+            selected=baseline_winner,
+            selection_policy=adv_cfg.selection_policy,
+        )
+        return _finalize_decision(
+            config,
+            baseline.baseline_ranked,
+            baseline.excluded,
+            advisory_record=skip_record,
+        )
+
+    try:
+        result = await advisory_pipeline.evaluate(
+            messages=messages,
+            raw_client_id=raw_client_id,
+        )
+    except Exception:
+        skip_record = AdvisoryDecisionRecord(
+            mode=adv_cfg.mode,
+            status="skipped",
+            skip_reason=AdvisorySkipReason.PROVIDER_ERROR,
+            question_set_version=adv_cfg.question_set.version,
+            signals_applied=False,
+            baseline_selected=baseline_winner,
+            hypothetical_selected=baseline_winner,
+            selected=baseline_winner,
+            selection_policy=adv_cfg.selection_policy,
+        )
+        return _finalize_decision(
+            config,
+            baseline.baseline_ranked,
+            baseline.excluded,
+            advisory_record=skip_record,
+        )
+
+    if not result.ok:
+        skip_reason = result.skip_reason or AdvisorySkipReason.PROVIDER_ERROR
+        skip_record = AdvisoryDecisionRecord(
+            mode=adv_cfg.mode,
+            status="skipped",
+            skip_reason=skip_reason,
+            client_id=result.client_id,
+            question_set_version=adv_cfg.question_set.version,
+            signals_applied=False,
+            baseline_selected=baseline_winner,
+            hypothetical_selected=baseline_winner,
+            selected=baseline_winner,
+            latency_ms=result.latency_ms,
+            cache_hit=result.cache_hit,
+            selection_policy=adv_cfg.selection_policy,
+            model_used=result.model_used,
+            quota_fallback_used=result.quota_fallback_used,
+            fallback_trigger=result.fallback_trigger,
+        )
+        return _finalize_decision(
+            config,
+            baseline.baseline_ranked,
+            baseline.excluded,
+            advisory_record=skip_record,
+        )
+
+    question_records = tuple(
+        AdvisoryQuestionRecord(
+            question_id=ans.question_id,
+            option_probabilities=dict(ans.option_probabilities),
+            confidence=ans.confidence,
+        )
+        for ans in result.answers
+    )
+    fallback_trigger = result.fallback_trigger
+
+    try:
+        scored = apply_advisory_scoring(
+            baseline.candidates_with_scores,
+            answers=result.answers,
+            advisory_config=adv_cfg,
+            base_weights=config.routing.weights,
+        )
+    except Exception:
+        # The advisory stage is best-effort and must never fail a user
+        # request (spec §11): any scoring failure degrades to baseline
+        # routing with a safe skipped record.
+        scoring_skip_record = AdvisoryDecisionRecord(
+            mode=adv_cfg.mode,
+            status="skipped",
+            skip_reason=AdvisorySkipReason.INVALID_RESPONSE,
+            client_id=result.client_id,
+            question_set_version=adv_cfg.question_set.version,
+            questions=question_records,
+            signals_applied=False,
+            baseline_selected=baseline_winner,
+            hypothetical_selected=baseline_winner,
+            selected=baseline_winner,
+            latency_ms=result.latency_ms,
+            cache_hit=result.cache_hit,
+            selection_policy=adv_cfg.selection_policy,
+            model_used=result.model_used,
+            quota_fallback_used=result.quota_fallback_used,
+            fallback_trigger=fallback_trigger,
+        )
+        return _finalize_decision(
+            config,
+            baseline.baseline_ranked,
+            baseline.excluded,
+            advisory_record=scoring_skip_record,
+        )
+
+    if adv_cfg.mode == "shadow":
+        shadow_record = AdvisoryDecisionRecord(
+            mode="shadow",
+            status="shadowed",
+            client_id=result.client_id,
+            question_set_version=adv_cfg.question_set.version,
+            questions=question_records,
+            signals_applied=False,
+            weight_adjustments=scored.weight_adjustments,
+            adjusted_weights=scored.adjusted_weights,
+            score_adjustments=scored.score_adjustments,
+            baseline_selected=baseline_winner,
+            hypothetical_selected=scored.hypothetical_selected,
+            selected=baseline_winner,
+            latency_ms=result.latency_ms,
+            cache_hit=result.cache_hit,
+            selection_policy=adv_cfg.selection_policy,
+            model_used=result.model_used,
+            quota_fallback_used=result.quota_fallback_used,
+            fallback_trigger=fallback_trigger,
+        )
+        return _finalize_decision(
+            config,
+            baseline.baseline_ranked,
+            baseline.excluded,
+            advisory_record=shadow_record,
+        )
+
+    # Report the weights actually used for scoring: under ``quality_first``
+    # the cost weight is treated as zero (spec §8), which is exactly what
+    # ``adjusted_weights.cost`` already encodes. When scoring was neutral
+    # (zero magnitude or a non-v1 question set), no weights were applied, so
+    # the decision keeps the baseline weights.
+    effective_weights = (
+        RoutingWeights(
+            quality=scored.adjusted_weights.quality,
+            tool_support=scored.adjusted_weights.tool_support,
+            latency=scored.adjusted_weights.latency,
+            cost=scored.adjusted_weights.cost,
+        )
+        if scored.signals_applied
+        else None
+    )
+    active_record = AdvisoryDecisionRecord(
+        mode="active",
+        status="evaluated",
+        client_id=result.client_id,
+        question_set_version=adv_cfg.question_set.version,
+        questions=question_records,
+        signals_applied=scored.signals_applied,
+        weight_adjustments=scored.weight_adjustments,
+        adjusted_weights=scored.adjusted_weights,
+        score_adjustments=scored.score_adjustments,
+        baseline_selected=baseline_winner,
+        hypothetical_selected=scored.hypothetical_selected,
+        selected=scored.hypothetical_selected,
+        latency_ms=result.latency_ms,
+        cache_hit=result.cache_hit,
+        selection_policy=adv_cfg.selection_policy,
+        model_used=result.model_used,
+        quota_fallback_used=result.quota_fallback_used,
+        fallback_trigger=fallback_trigger,
+    )
+    return _finalize_decision(
+        config,
+        scored.ranked,
+        baseline.excluded,
+        advisory_record=active_record,
+        effective_weights=effective_weights,
     )

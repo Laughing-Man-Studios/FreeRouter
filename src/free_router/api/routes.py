@@ -18,6 +18,7 @@ import httpx
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import StreamingResponse
 
+from free_router.advisory import CLIENT_ID_HEADER, AdvisoryInputPipeline
 from free_router.api import stream_dispatch
 from free_router.core.capabilities import CapacityProbe, detect_requirements
 from free_router.core.config import Config, ModelConfig
@@ -36,12 +37,13 @@ from free_router.core.normalization import (
     normalize_chat_completion_request,
     to_openai_completion,
 )
-from free_router.core.routing import resolve_request
+from free_router.core.routing import async_resolve_request
 from free_router.core.snapshot import RuntimeSnapshot
 from free_router.core.telemetry import TelemetryRecorder
 
 __all__ = [
     "chat_completions",
+    "get_advisory_pipeline",
     "get_config",
     "get_dispatcher",
     "get_runtime_snapshot",
@@ -93,6 +95,14 @@ def get_telemetry_recorder(request: Request) -> TelemetryRecorder | None:
     return cast(
         "TelemetryRecorder | None",
         getattr(request.app.state, "telemetry_recorder", None),
+    )
+
+
+def get_advisory_pipeline(request: Request) -> AdvisoryInputPipeline | None:
+    """Return the advisory input pipeline built during startup, or None when disabled."""
+    return cast(
+        "AdvisoryInputPipeline | None",
+        getattr(request.app.state, "advisory_pipeline", None),
     )
 
 
@@ -166,6 +176,7 @@ async def chat_completions(
     config: Config = Depends(get_config),
     dispatcher: Dispatcher = Depends(get_dispatcher),
     telemetry: TelemetryRecorder | None = Depends(get_telemetry_recorder),
+    advisory_pipeline: AdvisoryInputPipeline | None = Depends(get_advisory_pipeline),
 ) -> dict[str, Any] | StreamingResponse:
     """Handle an OpenAI-compatible chat completion request.
 
@@ -199,12 +210,15 @@ async def chat_completions(
     normalized = normalize_chat_completion_request(payload)
 
     estimate_lookup = telemetry.estimates_for if telemetry is not None else None
-    target, routing_decision = resolve_request(
+    target, routing_decision = await async_resolve_request(
         config,
         requirements,
         normalized.model,
         capacity_probe=_capacity_probe(dispatcher, snapshot),
         estimate_lookup=estimate_lookup,
+        advisory_pipeline=advisory_pipeline,
+        messages=normalized.messages,
+        raw_client_id=request.headers.get(CLIENT_ID_HEADER),
     )
     if not snapshot.is_provider_enabled(target.model.provider):
         raise NoAvailableCapacityError(
@@ -218,21 +232,24 @@ async def chat_completions(
             "candidates": [c.model_dump() for c in routing_decision.candidates],
             "selected": routing_decision.selected,
         }
+        routing_extra: dict[str, Any] = {
+            "event": "routing_decision",
+            "requested": routing_decision.requested,
+            "selected": routing_decision.selected,
+            "score": routing_decision.score,
+            "contributions": routing_decision.contributions,
+            "weights": routing_decision.weights.model_dump(exclude_none=True),
+            "estimates": routing_decision.estimates.model_dump(),
+            "candidates": [c.model_dump() for c in routing_decision.candidates],
+            "excluded": [e.model_dump() for e in routing_decision.excluded],
+        }
+        if routing_decision.advisory is not None:
+            routing_extra["advisory"] = routing_decision.advisory.model_dump()
         logger.info(
             "routing_decision: requested 'free', selected '%s' with score %s",
             target.model.id,
             routing_decision.score,
-            extra={
-                "event": "routing_decision",
-                "requested": routing_decision.requested,
-                "selected": routing_decision.selected,
-                "score": routing_decision.score,
-                "contributions": routing_decision.contributions,
-                "weights": routing_decision.weights.model_dump(exclude_none=True),
-                "estimates": routing_decision.estimates.model_dump(),
-                "candidates": [c.model_dump() for c in routing_decision.candidates],
-                "excluded": [e.model_dump() for e in routing_decision.excluded],
-            },
+            extra=routing_extra,
         )
         effective_request = normalized.model_copy(update={"model": target.model.id})
     elif target.selection == "substituted":

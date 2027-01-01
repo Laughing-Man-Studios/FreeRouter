@@ -50,6 +50,8 @@ class AdvisorySkipReason(StrEnum):
     CLIENT_DISABLED = "client_disabled"
     NO_USER_TEXT = "no_user_text"
     INPUT_TOO_LARGE = "input_too_large"
+    # Batch 3 (spec § 10)
+    SINGLE_CANDIDATE = "single_candidate"
 
 
 class FallbackTrigger(StrEnum):
