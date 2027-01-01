@@ -425,17 +425,6 @@ def _compute_outcome_deltas(
         by_model = {c.model: c for c in sample.candidates}
         base_cand = by_model.get(base_model)
         hyp_cand = by_model.get(hyp_model)
-        if (
-            base_cand is not None
-            and hyp_cand is not None
-            and base_cand.cost_prior is not None
-            and hyp_cand.cost_prior is not None
-            and base_cand.cost_prior > 0.0
-        ):
-            cost_reductions.append(
-                (base_cand.cost_prior - hyp_cand.cost_prior) / base_cand.cost_prior
-            )
-
         base_out = outcomes.get(base_model)
         hyp_out = outcomes.get(hyp_model)
         if (
@@ -445,6 +434,16 @@ def _compute_outcome_deltas(
             and hyp_out.meets_sample_floor
         ):
             disagreements_with_m5 += 1
+            if (
+                base_cand is not None
+                and hyp_cand is not None
+                and base_cand.cost_prior is not None
+                and hyp_cand.cost_prior is not None
+                and base_cand.cost_prior > 0.0
+            ):
+                cost_reductions.append(
+                    (base_cand.cost_prior - hyp_cand.cost_prior) / base_cand.cost_prior
+                )
             if base_out.success_rate is not None and hyp_out.success_rate is not None:
                 success_deltas.append(hyp_out.success_rate - base_out.success_rate)
             if base_out.tool_success_rate is not None and hyp_out.tool_success_rate is not None:
@@ -477,7 +476,7 @@ def _compute_outcome_deltas(
         and (mean_tool is None or mean_tool >= 0.0)
         and (mean_retry is None or mean_retry <= 0.0)
     )
-    improved = (
+    improved = outcome_evidence_present and (
         (mean_succ is not None and mean_succ >= MIN_QUALITY_GAIN_PP)
         or (mean_tool is not None and mean_tool >= MIN_QUALITY_GAIN_PP)
         or (mean_lat_imp is not None and mean_lat_imp >= MIN_LATENCY_IMPROVEMENT)
@@ -631,7 +630,7 @@ def evaluate_promotion_criteria(
         and (mean_tool is None or mean_tool >= 0.0)
         and (mean_retry is None or mean_retry <= 0.0)
     )
-    outcome_improved = (
+    outcome_improved = outcome_evidence_present and (
         (mean_succ is not None and mean_succ >= MIN_QUALITY_GAIN_PP)
         or (mean_tool is not None and mean_tool >= MIN_QUALITY_GAIN_PP)
         or (mean_lat_imp is not None and mean_lat_imp >= MIN_LATENCY_IMPROVEMENT)

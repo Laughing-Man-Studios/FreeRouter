@@ -233,15 +233,44 @@ calls, no database writes, and no log-schema changes:
 ```bash
 uv run python -m free_router.advisory.calibration \
   --logs path/to/routing_decisions.jsonl \
+  --outcomes path/to/outcomes.json \
+  --user-failures 0 \
+  --quota-breached false \
   --policy cheapest_adequate \
   --primary-outcome cost_reduction
 ```
 
+Pass `--privacy-docs-reviewed` only after completing the manual criterion 4
+privacy and documentation review. `outcomes.json` maps each model identifier to
+an `ObservedModelOutcome` object:
+
+```json
+{
+  "google/gemini-3.5-flash-lite": {
+    "success_rate": 0.96,
+    "tool_success_rate": 0.95,
+    "mean_latency_ms": 900.0,
+    "retry_rate": 0.02,
+    "outcome_samples": 40,
+    "tool_samples": 20,
+    "latency_samples": 40,
+    "meets_sample_floor": true
+  }
+}
+```
+
+If `--outcomes`, `--user-failures`, or `--quota-breached` is omitted, the CLI
+emits `status: "insufficient_evidence"` with `missing_inputs` rather than
+defaulting health or quota fields to zero/false.
+
 The replay evaluates the pre-declared `spec.md` §12.1 grid
 (`max_weight_adjustment` in `{0.0, 0.1, 0.2, 0.3, 0.4, 0.5}`, and under
 `quality_first` `near_tie_margin` in `{0.0, 0.02, 0.05}`), reuses
-`compute_v1_weight_adjustments` and `cost_component` directly, and recommends
-either the smallest qualifying setting or `stay_shadow`.
+`compute_v1_weight_adjustments` and `cost_component` directly, and emits one of
+three recommendation outcomes: `qualifying_candidate_found` (validated on a
+separate chronological split with M5 outcome guardrails),
+`insufficient_evidence` (in-sample match without a validation split), or
+`stay_shadow`.
 
 ## Evaluation outcome and promotion decision (T149 / T150)
 

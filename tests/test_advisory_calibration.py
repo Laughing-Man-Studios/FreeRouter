@@ -25,6 +25,7 @@ from free_router.advisory.calibration import (
     calibrate_shadow_samples,
     classify_sample_workload,
     evaluate_promotion_criteria,
+    load_outcomes_json,
     load_shadow_samples_jsonl,
     main,
     replay_candidate_setting,
@@ -561,3 +562,116 @@ def test_cli_reports_insufficient_evidence_when_operator_inputs_omitted(
     out = json.loads(capsys.readouterr().out)
     assert out["status"] == "insufficient_evidence"
     assert set(out["missing_inputs"]) == {"--outcomes", "--user-failures", "--quota-breached"}
+
+
+def test_cost_reduction_excludes_non_m5_covered_disagreements() -> None:
+    cands_cheaper = (
+        CandidateSnapshot(
+            model="strong",
+            components={"quality": 0.90, "tool_support": 1.0, "latency": 0.70},
+            baseline_score=0.91,
+            cost_prior=1.0,
+        ),
+        CandidateSnapshot(
+            model="cheap_no_m5",
+            components={"quality": 0.70, "tool_support": 1.0, "latency": 0.90},
+            baseline_score=0.81,
+            cost_prior=0.1,
+        ),
+    )
+    samples = [
+        _make_sample(
+            i,
+            candidates=cands_cheaper,
+            baseline_selected="strong",
+            hypothetical_selected="cheap_no_m5",
+        )
+        for i in range(25)
+    ]
+    # Only "strong" meets the M5 floor; "cheap_no_m5" does not.
+    outcomes = {
+        "strong": ObservedModelOutcome(
+            model="strong",
+            success_rate=0.95,
+            tool_success_rate=0.95,
+            retry_rate=0.02,
+            meets_sample_floor=True,
+        ),
+        "cheap_no_m5": ObservedModelOutcome(
+            model="cheap_no_m5",
+            success_rate=0.99,
+            tool_success_rate=0.99,
+            retry_rate=0.0,
+            meets_sample_floor=False,
+        ),
+    }
+    report = evaluate_promotion_criteria(samples, outcomes=outcomes)
+    assert report.disagreement_count == 25
+    assert report.disagreement_with_m5_count == 0
+    assert report.outcome_mean_cost_reduction is None
+    assert not report.outcome_improved
+    assert not report.outcome_met
+
+
+def test_load_outcomes_json_and_cli_evaluated_path(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    samples = [
+        _make_sample(
+            i,
+            task="agentic_tool_use" if i < 50 else "chat_summarization",
+            workload_label="agentic_tool" if i < 50 else "non_tool_chat",
+            hypothetical_selected="cheap" if i < 30 else "strong",
+        )
+        for i in range(100)
+    ]
+    log_file = tmp_path / "shadow.jsonl"
+    log_file.write_text(
+        "\n".join(json.dumps(s.model_dump(mode="json")) for s in samples) + "\n",
+        encoding="utf-8",
+    )
+    outcomes_file = tmp_path / "outcomes.json"
+    outcomes_file.write_text(
+        json.dumps(
+            {
+                "strong": {
+                    "success_rate": 0.95,
+                    "tool_success_rate": 0.95,
+                    "mean_latency_ms": 1200.0,
+                    "retry_rate": 0.02,
+                    "meets_sample_floor": True,
+                },
+                "cheap": {
+                    "success_rate": 0.96,
+                    "tool_success_rate": 0.95,
+                    "mean_latency_ms": 900.0,
+                    "retry_rate": 0.02,
+                    "meets_sample_floor": True,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded_outcomes = load_outcomes_json(outcomes_file)
+    assert set(loaded_outcomes.keys()) == {"strong", "cheap"}
+    assert loaded_outcomes["strong"].model == "strong"
+
+    code = main(
+        [
+            "--logs",
+            str(log_file),
+            "--outcomes",
+            str(outcomes_file),
+            "--user-failures",
+            "0",
+            "--quota-breached",
+            "false",
+            "--privacy-docs-reviewed",
+        ]
+    )
+    assert code == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["status"] == "evaluated"
+    assert out["skipped_rows"] == 0
+    assert out["promotion"]["all_met"] is True
+    assert out["calibration"]["total_samples"] == 100
