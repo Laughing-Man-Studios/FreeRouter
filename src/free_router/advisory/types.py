@@ -46,6 +46,10 @@ class AdvisorySkipReason(StrEnum):
     NON_FREE_TIER = "non_free_tier"
     NO_CREDENTIALS = "no_credentials"
     FALLBACK_DISABLED = "fallback_disabled"
+    # Batch 2 (spec §§ 5–6)
+    CLIENT_DISABLED = "client_disabled"
+    NO_USER_TEXT = "no_user_text"
+    INPUT_TOO_LARGE = "input_too_large"
 
 
 class FallbackTrigger(StrEnum):

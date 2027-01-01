@@ -441,3 +441,36 @@ def test_advisory_models_absent_from_v1_models(
     assert "gemini-decision-1" not in ids
     assert "google/gemini-decision-2" not in ids
     assert "google/gemini-3.5-flash-lite" in ids
+
+
+@pytest.mark.parametrize(
+    "bad_client_id",
+    [
+        "",
+        " ",
+        " leading",
+        "trailing ",
+        "openhands\n",
+        "my agent",
+        "agent/1",
+        'agent"1',
+        "agént",
+        "a" * 129,
+        "agent\x00id",
+        ".leading-dot",
+        "-leading-dash",
+    ],
+)
+def test_advisory_disabled_clients_rejects_invalid_identifiers(bad_client_id: str) -> None:
+    with pytest.raises(ValidationError, match="disabled_clients"):
+        AdvisoryConfig.model_validate(_valid_advisory(disabled_clients=[bad_client_id]))
+
+
+def test_advisory_disabled_clients_accepts_valid_identifiers_and_rejects_duplicates() -> None:
+    cfg = AdvisoryConfig.model_validate(
+        _valid_advisory(disabled_clients=["unidentified", "openhands", "app.v1", "agent_01"])
+    )
+    assert cfg.disabled_clients == ["unidentified", "openhands", "app.v1", "agent_01"]
+
+    with pytest.raises(ValidationError, match="duplicate"):
+        AdvisoryConfig.model_validate(_valid_advisory(disabled_clients=["openhands", "openhands"]))

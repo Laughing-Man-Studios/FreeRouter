@@ -246,3 +246,6 @@ Rehearse this on a disposable volume, never on the only copy of production state
   master key.
 - Backups contain metadata, ciphertext and audit history; treat them as sensitive even
   though provider keys remain encrypted.
+- For the optional M8 advisory routing stage (off by default) and its third-party
+  excerpt exposure, free-tier data-use caveat, caching, and per-client disable
+  controls, see `docs/M8_ADVISORY_ROUTING_AND_PRIVACY.md`.
